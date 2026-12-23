@@ -240,3 +240,27 @@ def test_consent_requires_separate_opt_in(profile, monkeypatch):
     with pytest.raises(SystemExit) as error:
         server.cli()
     assert error.value.code == 2
+
+
+def test_schedule_response_lost_after_acceptance(scenario, monkeypatch):
+    fake, api, stage, _ = scenario
+    schedule = staged(scenario)
+    assert fake.writes[0].url.params["notifySubscribers"] == "false"
+    assert "publishAt" not in json.loads(fake.writes[0].content)["status"]
+    with pytest.raises(Refused):
+        pub.execute(api, schedule)
+    jobs.approve(api.profile, schedule.job_id)
+    original = api.schedule
+
+    def lost(*args):
+        original(*args)
+        raise httpx.ReadTimeout("response lost")
+
+    monkeypatch.setattr(api, "schedule", lost)
+    with pytest.raises(httpx.ReadTimeout):
+        pub.execute(api, schedule)
+    assert fake.video["status"]["privacyStatus"] == "private"
+    assert fake.video["status"]["publishAt"] == "2099-02-01T17:00:00Z"
+    restarted = YouTube(api.profile, api.http)
+    assert pub.execute(restarted, schedule)["state"] == "check_studio"
+    assert len(fake.writes) == 4
