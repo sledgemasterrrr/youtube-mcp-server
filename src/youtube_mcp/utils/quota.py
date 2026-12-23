@@ -9,7 +9,13 @@ from zoneinfo import ZoneInfo
 from youtube_mcp.config import Profile, Refused, require
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
-COST = {"channels.list": 1, "videos.list": 1, "videos.update": 50, "thumbnails.set": 50}
+COST = {
+    "playlistItems.list": 1,
+    "channels.list": 1,
+    "videos.list": 1,
+    "videos.update": 50,
+    "thumbnails.set": 50,
+}
 
 
 @contextmanager
