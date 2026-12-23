@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from youtube_mcp.auth import access
-from youtube_mcp.config import VIDEO, Profile, require
+from youtube_mcp.config import VIDEO, Profile, Refused, require
 from youtube_mcp.media import Media
 from youtube_mcp.utils.quota import quota
 
@@ -15,6 +15,12 @@ DATA = "https://youtube.googleapis.com/youtube/v3/"
 UPLOAD = "https://youtube.googleapis.com/upload/youtube/v3/"
 REPORTS = "https://youtubeanalytics.googleapis.com/v2/reports"
 Json = dict[str, Any]
+
+
+class ReadFailure(Refused):
+    def __init__(self, status: int):
+        super().__init__("Google read failed")
+        self.status = status
 
 
 class YouTube:
@@ -34,11 +40,12 @@ class YouTube:
             require(self.profile.analytics)
             url = REPORTS
         else:
-            require(endpoint in {"channels", "videos", "search"})
+            require(endpoint in {"channels", "videos", "search", "playlistItems"})
             quota(self.profile, endpoint + ".list")
             url = DATA + endpoint
         response = self.request("GET", url, params=params)
-        require(response.status_code == 200, "Google read failed")
+        if response.status_code != 200:
+            raise ReadFailure(response.status_code)
         data: Json = response.json()
         require(isinstance(data, dict))
         return data
