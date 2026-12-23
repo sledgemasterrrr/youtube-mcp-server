@@ -1,67 +1,46 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.29.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "youtube-studio-mcp"
-version = "0.3.1"
-description = "A comprehensive MCP server for YouTube Data API, Analytics API, and Reporting API"
-readme = "README.md"
+name = "private-youtube-mcp"
+version = "0.4.0"
+description = "Single-channel, operator-approved YouTube publishing for private MCP clients"
+requires-python = ">=3.12,<3.13"
 license = "MIT"
-requires-python = ">=3.11"
-authors = [
-    { name = "Youtube MCP Server" },
-]
-keywords = ["mcp", "youtube", "analytics", "model-context-protocol"]
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-]
-
 dependencies = [
-    "mcp>=1.0.0",
-    "google-api-python-client>=2.100.0",
-    "google-auth>=2.23.0",
-    "google-auth-oauthlib>=1.1.0",
-    "google-auth-httplib2>=0.1.0",
-    "youtube-transcript-api>=1.0.0",
-    # Code uses the mcp 1.x API (from mcp.server.fastmcp import FastMCP);
-    # FastMCP was renamed to MCPServer in mcp 2.x. Floor 1.30.0 clears the
-    # known mcp advisories; cap <2 until the code is migrated.
-    "mcp>=1.30.0,<2",
+    "mcp>=1.30,<2",
+    "anyio>=4.12,<5",
+    "httpx>=0.28,<1",
+    "pydantic>=2.12,<3",
+    "uvicorn>=0.40,<1",
+    "starlette>=1,<2",
+    "tzdata>=2026.1",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.0",
-    "pytest-asyncio>=0.23",
-    "ruff>=0.4",
-]
+provision = ["google-auth-oauthlib>=1.2.4,<2"]
+
+[dependency-groups]
+dev = ["pytest>=9,<10", "ruff>=0.15", "mypy>=1.19", "pyyaml>=6", "types-pyyaml"]
 
 [project.scripts]
 youtube-studio-mcp = "youtube_mcp.server:main"
-
-[tool.hatch.build]
-exclude = [
-    ".claude",
-    ".venv-*",
-]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/youtube_mcp"]
 
 [tool.ruff]
-target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W"]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "W", "S"]
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S603", "S607"]
+
+[tool.mypy]
+strict = true
+files = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_mode = "auto"

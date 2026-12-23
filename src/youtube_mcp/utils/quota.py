@@ -1,71 +1,69 @@
-"""Client-side YouTube API quota tracking.
+"""Local reservations per profile. The Google Cloud project remains authoritative."""
 
-YouTube Data API v3 has a default daily quota of 10,000 units.
-This module tracks usage and hard-fails when the quota is exhausted.
-"""
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
-from datetime import date
+from youtube_mcp.config import Profile, Refused, require
 
-
-class QuotaExhaustedError(Exception):
-    def __init__(self, used: int, limit: int):
-        self.used = used
-        self.limit = limit
-        super().__init__(
-            f"YouTube API quota exhausted: {used}/{limit} units used today. "
-            f"Resets at midnight Pacific Time."
-        )
+PACIFIC = ZoneInfo("America/Los_Angeles")
+COST = {"channels.list": 1, "videos.list": 1, "videos.update": 50, "thumbnails.set": 50}
 
 
-# Quota costs per operation type (from Google's documentation)
-QUOTA_COSTS = {
-    "list": 1,
-    "insert": 50,
-    "update": 50,
-    "delete": 50,
-    "search": 100,
-    "video_insert": 1600,
-    "caption_insert": 400,
-    "caption_update": 450,
-    "thumbnail_set": 50,
-}
+@contextmanager
+def database(profile: Profile) -> Iterator[sqlite3.Connection]:
+    db = sqlite3.connect(profile.state / "publisher.sqlite", timeout=10)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS binding (id INTEGER PRIMARY KEY, channel TEXT)")
+            db.execute("INSERT OR IGNORE INTO binding VALUES (1, ?)", (profile.channel,))
+            require(
+                db.execute("SELECT channel FROM binding WHERE id=1").fetchone()[0]
+                == profile.channel,
+                "State belongs to a different channel",
+            )
+            yield db
+    finally:
+        db.close()
 
 
-class QuotaTracker:
-    def __init__(self, daily_limit: int = 10_000):
-        self.daily_limit = daily_limit
-        self._used = 0
-        self._date = date.today()
+def day() -> str:
+    return datetime.now(UTC).astimezone(PACIFIC).date().isoformat()
 
-    def _reset_if_new_day(self):
-        today = date.today()
-        if today != self._date:
-            self._used = 0
-            self._date = today
 
-    def consume(self, operation: str, count: int = 1):
-        """Consume quota units for an operation. Raises QuotaExhaustedError if exhausted."""
-        self._reset_if_new_day()
-        cost = QUOTA_COSTS.get(operation, 1) * count
-        if self._used + cost > self.daily_limit:
-            raise QuotaExhaustedError(self._used, self.daily_limit)
-        self._used += cost
-
-    @property
-    def used(self) -> int:
-        self._reset_if_new_day()
-        return self._used
-
-    @property
-    def remaining(self) -> int:
-        self._reset_if_new_day()
-        return self.daily_limit - self._used
-
-    def status(self) -> dict:
-        self._reset_if_new_day()
+def quota(profile: Profile, operation: str | None = None) -> dict[str, str | int]:
+    with database(profile) as db:
+        today = day()
+        db.execute("""CREATE TABLE IF NOT EXISTS usage
+                    (day TEXT PRIMARY KEY, units INTEGER, uploads INTEGER, searches INTEGER)""")
+        db.execute("INSERT OR IGNORE INTO usage VALUES (?,0,0,0)", (today,))
+        units, uploads, searches = db.execute(
+            "SELECT units,uploads,searches FROM usage WHERE day=?", (today,)
+        ).fetchone()
+        if operation:
+            if operation == "videos.insert":
+                uploads += 1
+            elif operation == "search.list":
+                searches += 1
+            else:
+                units += COST[operation]
+            if units > profile.units or uploads > profile.uploads or searches > profile.searches:
+                raise Refused("Local daily API budget exhausted")
+            db.execute(
+                "UPDATE usage SET units=?, uploads=?, searches=? WHERE day=?",
+                (units, uploads, searches, today),
+            )
         return {
-            "used": self._used,
-            "remaining": self.remaining,
-            "limit": self.daily_limit,
-            "date": str(self._date),
+            "pacific_day": today,
+            "units_reserved": units,
+            "units_budget": profile.units,
+            "searches_reserved": searches,
+            "search_budget": profile.searches,
+            "uploads_reserved": uploads,
+            "upload_budget": profile.uploads,
         }

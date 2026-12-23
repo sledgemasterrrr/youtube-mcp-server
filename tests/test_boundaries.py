@@ -20,7 +20,7 @@ def test_special_and_replaced_media(profile):
     outside = profile.state / "hidden"
     outside.write_bytes(b"1234ftypMP42")
     path.symlink_to(outside)
-    with pytest.raises(OSError), opened(profile.media, path.name):
+    with pytest.raises((OSError, Refused)), opened(profile.media, path.name):
         pytest.fail()
     path.unlink()
     path.hardlink_to(outside)

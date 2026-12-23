@@ -39,6 +39,8 @@ def opened(root: Path, name: str, *, image: bool = False) -> Iterator[Media]:
     require(re.fullmatch(NAME + suffix, name), "Invalid staging filename")
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     finally:
         os.close(directory)
@@ -46,7 +48,8 @@ def opened(root: Path, name: str, *, image: bool = False) -> Iterator[Media]:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
         size = info.st_size
-        require(0 < size <= (2 * 1024**2 if image else 256 * 1024**3), "Invalid file size")
+        require(12 <= size if not image else size >= 4)
+        require(size <= (2 * 1024**2 if image else 256 * 1024**3), "Invalid file size")
         mime, magic = IMAGES[Path(name).suffix] if image else ("video/mp4", b"ftyp")
         header = stream.read(12)
         require((header if image else header[4:]).startswith(magic), "Unexpected file type")
