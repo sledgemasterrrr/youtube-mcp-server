@@ -32,6 +32,7 @@ jobs:
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
           bash -n deploy/consent.sh
+          bash -n deploy/rotate.sh
           ruff check deploy/consent.py
           ruff check src tests
           ruff format --check src tests

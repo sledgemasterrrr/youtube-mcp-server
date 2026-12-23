@@ -240,3 +240,90 @@ def test_consent_requires_separate_opt_in(profile, monkeypatch):
     with pytest.raises(SystemExit) as error:
         server.cli()
     assert error.value.code == 2
+
+
+def test_schedule_response_lost_after_acceptance(scenario, monkeypatch):
+    fake, api, stage, _ = scenario
+    schedule = staged(scenario)
+    assert fake.writes[0].url.params["notifySubscribers"] == "false"
+    assert "publishAt" not in json.loads(fake.writes[0].content)["status"]
+    with pytest.raises(Refused):
+        pub.execute(api, schedule)
+    jobs.approve(api.profile, schedule.job_id)
+    original = api.schedule
+
+    def lost(*args):
+        original(*args)
+        raise httpx.ReadTimeout("response lost")
+
+    monkeypatch.setattr(api, "schedule", lost)
+    with pytest.raises(httpx.ReadTimeout):
+        pub.execute(api, schedule)
+    assert fake.video["status"]["privacyStatus"] == "private"
+    assert fake.video["status"]["publishAt"] == "2099-02-01T17:00:00Z"
+    restarted = YouTube(api.profile, api.http)
+    assert pub.execute(restarted, schedule)["state"] == "check_studio"
+    assert len(fake.writes) == 4
+
+
+def test_private_http_release_lifecycle(scenario, monkeypatch):
+    import secrets
+
+    from starlette.testclient import TestClient
+
+    from youtube_mcp.server import PrivateHTTP
+
+    fake, api, stage, spec = scenario
+    profile = api.profile
+    key = secrets.token_hex(32)
+    path = profile.secrets / "mcp.token"
+    path.write_text(key)
+    path.chmod(0o600)
+
+    def send(self, request):
+        request.read()
+        return fake(request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    with TestClient(PrivateHTTP(profile, 8000), base_url="http://localhost:8000") as client:
+        client.headers.update(
+            {"Authorization": "Bearer " + key, "Accept": "application/json, text/event-stream"}
+        )
+
+        def call(name, **arguments):
+            r = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+            )
+            assert r.status_code == 200
+            return r.json()["result"]
+
+        def success(name, **arguments):
+            reply = call(name, **arguments)
+            assert not reply.get("isError")
+            return reply["structuredContent"]
+
+        preview = success("preview_upload", **spec.model_dump())
+        assert preview["job_id"] == stage.job_id
+        assert call("execute_approved", job_id=stage.job_id)["isError"]
+        assert not fake.writes
+        jobs.approve(profile, stage.job_id)
+        assert success("execute_approved", job_id=stage.job_id)["state"] == "staged"
+        assert json.loads(fake.writes[0].content)["status"]["privacyStatus"] == "private"
+        plan = success("preview_schedule", stage_job_id=stage.job_id, publish_at=FUTURE)
+        job = plan["job_id"]
+        assert plan["plan"]["publish_at"] == "2099-02-01T17:00:00Z"
+        assert call("execute_approved", job_id=job)["isError"]
+        assert len(fake.writes) == 3
+        jobs.approve(profile, job)
+        for _ in range(2):
+            assert success("execute_approved", job_id=job)["state"] == "scheduled"
+        state = success("video_status", video_id=VID)
+        assert state["privacyStatus"] == "private"
+        assert state["publishAt"] == plan["plan"]["publish_at"]
+        assert len(fake.writes) == 4
