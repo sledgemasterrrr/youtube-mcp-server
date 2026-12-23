@@ -6,10 +6,12 @@ import pytest
 
 from youtube_mcp import jobs, server
 from youtube_mcp.api import YouTube
+from youtube_mcp.tools import sync
 from youtube_mcp.utils.quota import database, quota
 
 
 def fake(monkeypatch, profile, error=0, foreign=False):
+    monkeypatch.setattr(sync, "bounded", sync.run)
     calls = []
     monkeypatch.setattr("youtube_mcp.api.access", lambda *_: ("fixture", time.time() + 3600))
 
@@ -49,6 +51,9 @@ def fake(monkeypatch, profile, error=0, foreign=False):
                 ),
             )
         assert endpoint == "reports" and args["ids"] == "channel==MINE"
+        assert args["maxResults"] == ("28" if args["dimensions"] == "day" else "51")
+        assert args["sort"] == ("day" if args["dimensions"] == "day" else "-views")
+        assert "Revenue" not in args["metrics"]
         if error == -1:
             raise httpx.ConnectError("secret")
         if error:
@@ -122,3 +127,82 @@ def test_report_schema_and_cutoff(profile, monkeypatch):
         row[0] = "2025-01-02"
         headers.reverse()
         assert run() == dict(state="incomplete", rows=[])
+
+
+def test_late_identity_discards_snapshot_and_releases_lock(profile, monkeypatch):
+    calls = fake(monkeypatch, profile)
+    start = time.monotonic()
+    monkeypatch.setattr(
+        sync.time, "monotonic", lambda: start + (31 if calls.count("channels") == 3 else 0)
+    )
+    assert server.dispatch(profile, "channel_sync", {}) == {"state": "transport"}
+    with profile.exclusive():
+        assert calls[-1] == "channels"
+
+
+def test_remaining_timeout_covers_refresh_and_final_check(profile, monkeypatch):
+    clock = [100.0]
+    seen = []
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+
+    def send(self, request):
+        seen.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={}, request=request)
+
+    monkeypatch.setattr(httpx.Client, "_send_single_request", send)
+
+    def probe(api):
+        api.http.post("https://example.invalid/refresh")
+        clock[0] += 29
+        api.http.get("https://example.invalid/verify")
+        clock[0] += 1
+        with pytest.raises(httpx.ReadTimeout):
+            api.http.get("https://example.invalid/late")
+        return {"state": "verified"}
+
+    monkeypatch.setattr(sync, "snapshot", probe)
+    assert sync.run(profile) == {"state": "transport"}
+    assert seen == [5, 1]
+
+
+def test_hard_stop_reaps_worker_and_releases_lock(profile, monkeypatch):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from youtube_mcp.config import Refused
+
+    for key, val in {
+        "CHANNEL_ID": profile.channel,
+        "MODE": profile.mode,
+        "STATE": profile.state,
+        "MEDIA": profile.media,
+        "SECRETS": profile.secrets,
+        "ANALYTICS": 1,
+    }.items():
+        monkeypatch.setenv("YT_" + key, str(val))
+    # Stop the real worker inside its first quota reservation, before auth.
+    # Observe its lock, then verify the timeout released it before returning.
+    monkeypatch.setattr(sync, "HARD_SECONDS", 2.5)
+    db = sqlite3.connect(profile.state / "publisher.sqlite")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(server.dispatch, profile, "channel_sync", {})
+            until = time.monotonic() + 2
+            while time.monotonic() < until:
+                if (profile.state / "publisher.lock").exists():
+                    with pytest.raises(Refused), profile.exclusive():
+                        pytest.fail("worker did not hold the profile lock")
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail("worker did not start")
+            assert result.result(timeout=4) == {"state": "transport"}
+            with profile.exclusive():
+                assert result.done()
+    finally:
+        db.close()
+    # A real worker can be started again. No grant exists and the quota
+    # guard must return before attempting any external request.
+    monkeypatch.setenv("YT_UNITS", "100")
+    assert server.dispatch(replace(profile, units=100), "channel_sync", {}) == {"state": "quota"}

@@ -99,10 +99,10 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return pub.dry_run(p, request)
     if isinstance(request, pub.Job) and name == "job_status":
         return jobs.status(p, request.job_id)
+    if name == "channel_sync":
+        return sync.bounded(p)
     with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
         api = YouTube(p, http)
-        if name == "channel_sync":
-            return sync.snapshot(api)
         if isinstance(request, research.Research):
             return research.research(api, request)
         if isinstance(request, research.History):

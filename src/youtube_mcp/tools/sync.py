@@ -1,14 +1,19 @@
 """One bounded snapshot. No write methods, arbitrary filters or report URLs."""
 
+import json
 import math
+import os
 import re
+import subprocess
+import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
 from youtube_mcp.api import Json, ReadFailure, YouTube
-from youtube_mcp.config import VIDEO, Refused, require
+from youtube_mcp.config import VIDEO, Profile, Refused, require
 from youtube_mcp.tools.research import quoted
 from youtube_mcp.utils.quota import PACIFIC, database, quota
 
@@ -99,6 +104,9 @@ def inventory(api: YouTube, playlist: str) -> Json:
 
 
 def report(api: YouTube, dimension: str, start: str, end: str) -> Json:
+    # Top videos requires a sort and permits at most 200. One lookahead
+    # row distinguishes truncation. Day has at most 28 unique dates.
+    limit = 28 if dimension == "day" else 51
     metrics = (
         "views,estimatedMinutesWatched" if dimension == "insightTrafficSourceType" else METRICS
     )
@@ -111,11 +119,11 @@ def report(api: YouTube, dimension: str, start: str, end: str) -> Json:
             dimensions=dimension,
             metrics=metrics,
             sort="day" if dimension == "day" else "-views",
-            maxResults="51",
+            maxResults=str(limit),
         )
         require([h["name"] for h in data["columnHeaders"]] == [dimension, *metrics.split(",")])
         rows = data.get("rows", [])
-        require(isinstance(rows, list) and len(rows) <= 51)
+        require(isinstance(rows, list) and len(rows) <= limit)
         keys = set()
         for row in rows:
             require(isinstance(row, list) and len(row) == 1 + len(metrics.split(",")))
@@ -232,3 +240,68 @@ def snapshot(api: YouTube) -> Json:
         )
     except (Refused, httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as e:
         return dict(state=reason(e))
+
+
+# Socket timeouts reset on each chunk. A separate read-only process gives
+# even DNS stalls, trickled bodies and SQLite waits a single hard deadline.
+HARD_SECONDS = 35.0
+SOFT_SECONDS = 30.0
+REQUEST_SECONDS = 5.0
+_worker = threading.Lock()
+
+
+def run(profile: Profile) -> Json:
+    deadline = time.monotonic() + SOFT_SECONDS
+
+    def budget(request: httpx.Request) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise httpx.ReadTimeout("Sync deadline reached")
+        request.extensions["timeout"] = httpx.Timeout(min(REQUEST_SECONDS, remaining)).as_dict()
+
+    with (
+        profile.exclusive(),
+        httpx.Client(
+            timeout=REQUEST_SECONDS, trust_env=False, event_hooks={"request": [budget]}
+        ) as client,
+    ):
+        result = snapshot(YouTube(profile, client))
+        if time.monotonic() >= deadline:
+            return {"state": "transport"}
+        return result
+
+
+def bounded(profile: Profile) -> Json:
+    # Only the server's fixed profile is allowed. No tool arguments, secret
+    # values or network destinations are passed on the command line.
+    deadline = time.monotonic() + HARD_SECONDS
+    if not _worker.acquire(blocking=False):
+        return {"state": "incomplete"}
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"state": "transport"}
+        completed = subprocess.run(  # noqa: S603
+            [sys.executable, "-B", "-P", "-m", "youtube_mcp.tools.sync"],
+            input=repr(profile).encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=remaining,
+            check=True,
+        )
+        data: Json = json.loads(completed.stdout)
+        require(isinstance(data, dict))
+        return data
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return {"state": "transport"}
+    finally:
+        _worker.release()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    configured = Profile.load()
+    # Compare configuration inside the deadline, including mounted path checks.
+    require(sys.stdin.buffer.read() == repr(configured).encode())
+    require(configured.mode != "offline" and configured.analytics)
+    print(json.dumps(run(configured), allow_nan=False))
