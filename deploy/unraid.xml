@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Container version="2">
+  <Name>private-youtube-a</Name>
+  <Repository>ghcr.io/sledgemasterrrr/youtube-mcp-server:stable</Repository>
+  <Network>yt-a</Network>
+  <Privileged>false</Privileged>
+  <Project>https://github.com/sledgemasterrrr/youtube-mcp-server</Project>
+  <Overview>One private MCP publisher. Create a dedicated bridge and three host directories first. Use distinct paths, names, channel IDs, secrets and bridges per instance.</Overview>
+  <ExtraParams>--user=10001:10001 --init --restart=unless-stopped --stop-timeout=300 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=128 --memory=512m --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 --log-opt=max-size=5m --log-opt=max-file=3</ExtraParams>
+  <Config Name="Persistent state" Target="/state" Mode="rw" Type="Path" Display="always" Required="true" Mask="false" />
+  <Config Name="Secrets" Target="/secrets" Mode="ro" Type="Path" Display="always" Required="true" Mask="false" />
+  <Config Name="Finished media" Target="/media" Mode="ro" Type="Path" Display="always" Required="true" Mask="false" />
+  <Config Name="Expected channel" Target="YT_CHANNEL_ID" Mode="" Type="Variable" Display="always" Required="true" Mask="false" />
+  <Config Name="Operating mode" Target="YT_MODE" Default="offline|read|stage|schedule" Mode="" Type="Variable" Display="always" Required="true" Mask="false">offline</Config>
+  <Config Name="Enable Analytics" Target="YT_ANALYTICS" Default="0|1" Mode="" Type="Variable" Display="always" Required="true" Mask="false">0</Config>
+  <Config Name="Allowed HTTP host" Target="YT_HTTP_HOST" Mode="" Type="Variable" Display="always" Required="true" Mask="false">private-youtube-a:8000</Config>
+</Container>

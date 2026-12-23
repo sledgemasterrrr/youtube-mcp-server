@@ -1,195 +1,267 @@
-"""Video publishing tools — upload, update metadata, thumbnails, delete."""
+"""Private upload followed by a separate, approved, future-only release."""
 
-import os
+import re
+import time
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
-from googleapiclient.http import MediaFileUpload
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from youtube_mcp.server import auth, mcp, quota
+from youtube_mcp import jobs
+from youtube_mcp.api import Json, YouTube
+from youtube_mcp.config import VIDEO, Profile, require
+from youtube_mcp.media import NAME, Media, opened
+from youtube_mcp.utils.quota import quota
 
 
-@mcp.tool()
-def youtube_upload_video(
-    file_path: str,
-    title: str,
-    description: str = "",
-    tags: list[str] | None = None,
-    category_id: str = "22",
-    privacy_status: str = "private",
-    publish_at: str | None = None,
-) -> dict:
-    """Upload a video to YouTube.
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
-    Costs 1,600 quota units. Video is uploaded as private by default.
 
-    Args:
-        file_path: Absolute path to the video file
-        title: Video title (max 100 characters)
-        description: Video description (max 5,000 characters)
-        tags: List of tags
-        category_id: YouTube category ID (default "22" = People & Blogs)
-        privacy_status: "private", "public", or "unlisted"
-        publish_at: ISO 8601 datetime to schedule publishing (requires privacy_status="private")
-    """
-    if not os.path.exists(file_path):
-        return {"error": f"File not found: {file_path}"}
+class Video(Input):
+    video_id: str = Field(pattern=f"^{VIDEO}$")
 
-    quota.consume("video_insert")
-    youtube = auth.build_youtube_service()
 
-    body = {
-        "snippet": {
-            "title": title[:100],
-            "description": description[:5000],
-            "tags": tags or [],
-            "categoryId": category_id,
-        },
-        "status": {
-            "privacyStatus": privacy_status,
-            "selfDeclaredMadeForKids": False,
-        },
-    }
+class Job(Input):
+    job_id: str = Field(pattern="^[0-9a-f]{64}$")
 
-    if publish_at and privacy_status == "private":
-        body["status"]["publishAt"] = publish_at
 
-    media = MediaFileUpload(file_path, resumable=True)
+class DryRun(Input):
+    publish_at: str = Field(max_length=32)
 
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media,
+
+class Schedule(DryRun):
+    stage_job_id: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+def clean(text: str) -> bool:
+    return all(c not in "<>" and (c.isprintable() or c == "\n") for c in text)
+
+
+def tag_size(tags: list[str]) -> int:
+    return len(",".join(tags)) + 2 * sum(" " in t for t in tags)
+
+
+class Upload(Input):
+    file: str = Field(pattern=rf"^{NAME}\.mp4$")
+    thumbnail: str | None = Field(default=None, pattern=rf"^{NAME}\.(jpg|png)$")
+    title: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=5000)
+    tags: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(
+        default_factory=list, max_length=50
     )
+    category_id: str = Field(pattern=r"^[1-9][0-9]{0,2}$")
+    made_for_kids: bool
+    synthetic_media: bool
 
-    response = request.execute()
+    @model_validator(mode="after")
+    def bounds(self) -> "Upload":
+        require(clean(self.description) and len(self.description.encode()) <= 5000)
+        require(all(t.strip() and clean(t) and "\n" not in t for t in [self.title, *self.tags]))
+        require(len({t.casefold() for t in self.tags}) == len(self.tags))
+        require(all(len(t) > 1 and t.strip() == t for t in self.tags))
+        require(tag_size(self.tags) <= 500 and all("," not in t for t in self.tags))
+        return self
 
-    return {
-        "id": response["id"],
-        "title": response["snippet"]["title"],
-        "privacy": response["status"]["privacyStatus"],
-        "publish_at": response["status"].get("publishAt"),
-        "url": f"https://www.youtube.com/watch?v={response['id']}",
-        "quota_cost": 1600,
-    }
-
-
-@mcp.tool()
-def youtube_update_video(
-    video_id: str,
-    title: str | None = None,
-    description: str | None = None,
-    tags: list[str] | None = None,
-    category_id: str | None = None,
-    privacy_status: str | None = None,
-    publish_at: str | None = None,
-    made_for_kids: bool | None = None,
-) -> dict:
-    """Update metadata for an existing video.
-
-    Only provided fields are updated; others remain unchanged.
-
-    Args:
-        video_id: YouTube video ID
-        title: New title (max 100 characters)
-        description: New description (max 5,000 characters)
-        tags: New tags (replaces existing tags)
-        category_id: New category ID
-        privacy_status: "private", "public", or "unlisted"
-        publish_at: ISO 8601 datetime to schedule publishing (requires privacy_status="private" — either passed explicitly here or already set on the video).
-        made_for_kids: COPPA self-declaration. Pass True/False to set selfDeclaredMadeForKids. Videos that were uploaded without this declaration cannot be published until it is set.
-    """
-    quota.consume("list")
-    youtube = auth.build_youtube_service()
-
-    # Fetch current video data first
-    current = youtube.videos().list(part="snippet,status", id=video_id).execute()
-    items = current.get("items", [])
-    if not items:
-        return {"error": f"Video not found: {video_id}"}
-
-    video = items[0]
-    snippet = video["snippet"]
-    status = video["status"]
-
-    # Update only provided fields
-    if title is not None:
-        snippet["title"] = title[:100]
-    if description is not None:
-        snippet["description"] = description[:5000]
-    if tags is not None:
-        snippet["tags"] = tags
-    if category_id is not None:
-        snippet["categoryId"] = category_id
-
-    body = {"id": video_id, "snippet": snippet}
-
-    if privacy_status is not None or publish_at is not None or made_for_kids is not None:
-        effective_privacy = privacy_status or status.get("privacyStatus", "private")
-        new_status = {"privacyStatus": effective_privacy}
-        if publish_at:
-            if effective_privacy != "private":
-                return {"error": "publish_at requires privacy_status='private'"}
-            new_status["publishAt"] = publish_at
-        if made_for_kids is not None:
-            new_status["selfDeclaredMadeForKids"] = made_for_kids
-        body["status"] = new_status
-        parts = "snippet,status"
-    else:
-        parts = "snippet"
-
-    quota.consume("update")
-    response = youtube.videos().update(part=parts, body=body).execute()
-
-    # part='snippet' responses omit the 'status' block entirely, so access it
-    # defensively. Only surface these fields when the server actually
-    # returned them.
-    response_status = response.get("status") or {}
-    return {
-        "id": response["id"],
-        "title": response["snippet"]["title"],
-        "privacy": response_status.get("privacyStatus"),
-        "publish_at": response_status.get("publishAt"),
-        "updated": True,
-    }
-
-
-@mcp.tool()
-def youtube_set_thumbnail(video_id: str, file_path: str) -> dict:
-    """Upload a custom thumbnail for a video.
-
-    Args:
-        video_id: YouTube video ID
-        file_path: Absolute path to the thumbnail image (JPEG, PNG, GIF, BMP; max 2MB)
-    """
-    if not os.path.exists(file_path):
-        return {"error": f"File not found: {file_path}"}
-
-    quota.consume("thumbnail_set")
-    youtube = auth.build_youtube_service()
-
-    media = MediaFileUpload(file_path)
-    response = youtube.thumbnails().set(videoId=video_id, media_body=media).execute()
-
-    items = response.get("items", [])
-    if items:
+    def metadata(self) -> Json:
         return {
-            "video_id": video_id,
-            "thumbnail_url": items[0].get("default", {}).get("url"),
-            "updated": True,
+            "snippet": {
+                "title": self.title,
+                "description": self.description,
+                "categoryId": self.category_id,
+                "tags": self.tags,
+            },
+            "status": {
+                "privacyStatus": "private",
+                "selfDeclaredMadeForKids": self.made_for_kids,
+                "containsSyntheticMedia": self.synthetic_media,
+            },
         }
 
-    return {"video_id": video_id, "updated": True}
+
+def future(value: str) -> str:
+    require(
+        re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+            value,
+        )
+        and not value.endswith("-00:00"),
+        "Supply RFC3339 seconds and a timezone",
+    )
+    target = datetime.fromisoformat(value).astimezone(UTC)
+    require(target > datetime.now(UTC) + timedelta(minutes=5), "Allow more than five minutes")
+    return target.isoformat().replace("+00:00", "Z")
 
 
-@mcp.tool()
-def youtube_delete_video(video_id: str) -> dict:
-    """Delete a video. This action is irreversible.
+def dry_run(p: Profile, request: DryRun) -> Json:
+    return {
+        "dry_run": True,
+        "channel": p.channel,
+        "privacyStatus": "private",
+        "publishAt": future(request.publish_at),
+        "google_calls": 0,
+        "ownership_checked": False,
+        "release_requested": False,
+    }
 
-    Args:
-        video_id: YouTube video ID to delete
-    """
-    quota.consume("delete")
-    youtube = auth.build_youtube_service()
 
-    youtube.videos().delete(id=video_id).execute()
+def files(stack: ExitStack, p: Profile, spec: Upload) -> tuple[Media, Media | None]:
+    video = stack.enter_context(opened(p.media, spec.file))
+    image = (
+        stack.enter_context(opened(p.media, spec.thumbnail, image=True)) if spec.thumbnail else None
+    )
+    return video, image
 
-    return {"video_id": video_id, "deleted": True}
+
+def preview_upload(p: Profile, spec: Upload) -> Json:
+    with ExitStack() as stack:
+        video, image = files(stack, p, spec)
+        return jobs.preview(
+            p,
+            "stage",
+            {
+                "metadata": spec.model_dump(),
+                "video_sha256": video.digest,
+                "thumbnail_sha256": image.digest if image else None,
+                "privacy": "private",
+            },
+        )
+
+
+def private(resource: Json) -> Json:
+    status: Json = resource["status"]
+    require(status["privacyStatus"] == "private" and not status.get("publishAt"))
+    require(status["uploadStatus"] in {"uploaded", "processed"})
+    return status
+
+
+def budget(p: Profile, needed: int) -> None:
+    require(int(quota(p)["units_reserved"]) + needed <= p.units, "Insufficient readback budget")
+
+
+def stage(api: YouTube, job: str, plan: Json) -> None:
+    p = api.profile
+    spec = Upload.model_validate(plan["metadata"])
+    with ExitStack() as stack:
+        video, image = files(stack, p, spec)
+        require(
+            video.digest == plan["video_sha256"]
+            and (image.digest if image else None) == plan["thumbnail_sha256"],
+            "Media changed",
+        )
+        api.verify()
+        # Hold the profile lock and leave room for identity checks during token refresh.
+        budget(p, (54 if image else 2) + 6)
+        quota(p, "videos.insert")
+        jobs.claim(p, job, "upload:" + video.digest)
+        uploaded = api.upload(video, spec.metadata())
+        video_id = uploaded["id"]
+        jobs.progress(p, job, video_id, "check_studio")
+        require(uploaded["snippet"]["channelId"] == p.channel)
+        require(uploaded["status"]["privacyStatus"] == "private")
+        require(uploaded["status"]["containsSyntheticMedia"] is spec.synthetic_media)
+        status = private(api.owned(video_id))
+        require(status["selfDeclaredMadeForKids"] is spec.made_for_kids)
+        if image:
+            api.thumbnail(video_id, image)
+            private(api.owned(video_id))
+        jobs.progress(p, job, video_id, "staged")
+
+
+def schedulable(api: YouTube, stage_job: str) -> tuple[Json, Json]:
+    state = jobs.status(api.profile, stage_job)
+    require(state["state"] == "staged" and state["plan"]["action"] == "stage")
+    video = api.owned(state["video_id"])
+    expected = Upload.model_validate(state["plan"]["metadata"]).metadata()["snippet"]
+    live = video["snippet"]
+    require(
+        all(live.get(k, [] if k == "tags" else "") == v for k, v in expected.items()),
+        "Video metadata changed, check Studio",
+    )
+    status = private(video)
+    require(status["uploadStatus"] == "processed", "Wait for processing in YouTube Studio")
+    require(status["selfDeclaredMadeForKids"] is state["plan"]["metadata"]["made_for_kids"])
+    require(video["etag"] and video["etag"] != "*")
+    fields = (
+        "privacyStatus",
+        "license",
+        "publicStatsViewable",
+        "embeddable",
+        "selfDeclaredMadeForKids",
+    )
+    preserved = {k: status[k] for k in fields}
+    if "containsSyntheticMedia" in status:
+        preserved["containsSyntheticMedia"] = status["containsSyntheticMedia"]
+    return video, preserved
+
+
+def preview_schedule(api: YouTube, request: Schedule) -> Json:
+    target = future(request.publish_at)
+    video, fields = schedulable(api, request.stage_job_id)
+    return jobs.preview(
+        api.profile,
+        "schedule",
+        {
+            "stage_job_id": request.stage_job_id,
+            "video_id": video["id"],
+            "publish_at": target,
+            "watch_url": "https://www.youtube.com/watch?v=" + video["id"],
+            "metadata": jobs.status(api.profile, request.stage_job_id)["plan"]["metadata"],
+            "etag": video["etag"],
+            "preserve": fields,
+        },
+    )
+
+
+def release(api: YouTube, job: str, plan: Json) -> None:
+    p = api.profile
+    video, fields = schedulable(api, plan["stage_job_id"])
+    require(
+        video["id"] == plan["video_id"]
+        and video["etag"] == plan["etag"]
+        and fields == plan["preserve"],
+        "Video changed, preview again",
+    )
+    target = future(plan["publish_at"])
+    budget(p, 52)
+    quota(p, "videos.update")
+    jobs.claim(p, job, "schedule:" + plan["stage_job_id"])
+    api.schedule(video["id"], video["etag"], {**fields, "publishAt": future(target)})
+    actual = api.owned(video["id"])["status"]
+    require(
+        actual["privacyStatus"] == "private"
+        and datetime.fromisoformat(actual["publishAt"]) == datetime.fromisoformat(target)
+    )
+    require(all(actual.get(k) == v for k, v in fields.items() if k != "containsSyntheticMedia"))
+    jobs.progress(p, job, video["id"], "scheduled")
+
+
+def execute(api: YouTube, request: Job) -> Json:
+    p = api.profile
+    state = jobs.status(p, request.job_id)
+    if state["state"] in {"check_studio", "scheduled", "staged"}:
+        return state
+    require(
+        state["state"] == "approved" and state["expires_unix"] > time.time(),
+        "Local operator approval required",
+    )
+    plan = state["plan"]
+    if plan["action"] == "stage" and p.mode in {"stage", "schedule"}:
+        stage(api, request.job_id, plan)
+    else:
+        require(p.mode == "schedule" and plan["action"] == "schedule")
+        release(api, request.job_id, plan)
+    return jobs.status(p, request.job_id)
+
+
+def video_status(api: YouTube, video_id: str) -> Json:
+    status = api.owned(video_id)["status"]
+    return {
+        "video_id": video_id,
+        **{
+            k: status.get(k)
+            for k in ("privacyStatus", "publishAt", "uploadStatus", "selfDeclaredMadeForKids")
+        },
+    }

@@ -1,0 +1,101 @@
+"""A preview is immutable. Commit an attempt before touching Google, never replay it."""
+
+import hashlib
+import json
+import sqlite3
+import time
+
+from youtube_mcp.api import Json
+from youtube_mcp.config import Profile, Refused, require
+from youtube_mcp.utils.quota import database
+
+
+def canonical(payload: Json) -> str:
+    return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def purge(p: Profile) -> None:
+    """Purge API data after 28 days. Keep local attempt digests independent of plan data."""
+    with database(p) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS jobs(
+                id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL,
+                expires INTEGER, video TEXT, created INTEGER NOT NULL)""")
+        db.execute("CREATE TABLE IF NOT EXISTS attempts (fingerprint TEXT PRIMARY KEY)")
+        db.execute(
+            "DELETE FROM jobs WHERE created < ? OR (state='preview' AND expires < ?)",
+            (time.time() - 28 * 86400, time.time()),
+        )
+
+
+def preview(p: Profile, kind: str, payload: Json) -> Json:
+    document = {"channel": p.channel, "action": kind, **payload}
+    plan = canonical(document)
+    job = hashlib.sha256(plan.encode()).hexdigest()
+    purge(p)
+    with database(p) as db:
+        require(
+            db.execute("SELECT count(*) FROM jobs WHERE state='preview'").fetchone()[0] < 200,
+            "Too many pending previews",
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO jobs(id,plan,state,expires,created) VALUES (?,?,'preview',?,?)",
+            (job, plan, int(time.time()) + 86400, int(time.time())),
+        )
+    return status(p, job)
+
+
+def record(p: Profile, job: str) -> sqlite3.Row:
+    with database(p) as db:
+        row: sqlite3.Row | None = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+    if row is None:
+        raise Refused("Unknown job")
+    require(hashlib.sha256(row["plan"].encode()).hexdigest() == job)
+    require(json.loads(row["plan"])["channel"] == p.channel)
+    return row
+
+
+def status(p: Profile, job: str) -> Json:
+    row = record(p, job)
+    return {
+        "job_id": job,
+        "plan": json.loads(row["plan"]),
+        "state": row["state"],
+        "video_id": row["video"],
+        "expires_unix": row["expires"],
+    }
+
+
+def approve(p: Profile, job: str) -> None:
+    """Operator CLI only. A second approval cannot reset an attempt."""
+    with p.exclusive():
+        state = status(p, job)
+        action = state["plan"]["action"]
+        require(p.mode == "schedule" or (p.mode == "stage" and action == "stage"))
+        require(
+            state["state"] in {"preview", "approved"}
+            and (state["state"] == "approved" or state["expires_unix"] > time.time())
+        )
+        with database(p) as db:
+            db.execute(
+                "UPDATE jobs SET state='approved',expires=? WHERE id=?",
+                (int(time.time()) + 900, job),
+            )
+
+
+def claim(p: Profile, job: str, key: str) -> None:
+    try:
+        with database(p) as db:
+            db.execute("INSERT INTO attempts VALUES (?)", (key,))
+            result = db.execute(
+                """UPDATE jobs SET state='check_studio',expires=NULL
+                        WHERE id=? AND state='approved' AND expires>?""",
+                (job, time.time()),
+            )
+            require(result.rowcount == 1, "Missing or expired approval")
+    except sqlite3.IntegrityError:
+        raise Refused("Already attempted this media or schedule, check Studio") from None
+
+
+def progress(p: Profile, job: str, video: str, state: str) -> None:
+    with database(p) as db:
+        db.execute("UPDATE jobs SET state=?,video=? WHERE id=?", (state, video, job))

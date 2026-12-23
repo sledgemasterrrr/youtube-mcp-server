@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!LICENSE
+!deploy/uv.txt
+!pyproject.toml
+!uv.lock
+!src/youtube_mcp/*.py
+!src/youtube_mcp/tools/*.py
+!src/youtube_mcp/utils/*.py
