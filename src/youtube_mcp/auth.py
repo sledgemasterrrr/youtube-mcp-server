@@ -99,7 +99,7 @@ def access(p: Profile, http: httpx.Client) -> tuple[str, float]:
     return record["access_token"], record["expires"]
 
 
-def provision(p: Profile) -> None:
+def provision(p: Profile, *, forwarded: bool = False) -> None:
     from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 
     from youtube_mcp.api import YouTube
@@ -111,10 +111,11 @@ def provision(p: Profile) -> None:
         )
         credentials = flow.run_local_server(
             host="127.0.0.1",
-            port=0,
+            port=8765 if forwarded else 0,
+            open_browser=not forwarded,
             prompt="consent",
             timeout_seconds=180,
-            authorization_prompt_message=None,
+            authorization_prompt_message="Open privately on this Mac: {url}" if forwarded else None,
         )
         require(credentials.refresh_token and credentials.token)
         require(sorted(credentials.granted_scopes or credentials.scopes or []) == scopes(p))

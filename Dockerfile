@@ -9,6 +9,17 @@ RUN uv sync --locked --no-dev --no-install-project --no-build --no-cache
 COPY src/youtube_mcp /opt/runtime/lib/python3.12/site-packages/youtube_mcp
 RUN printf '%s\n' '#!/opt/runtime/bin/python' 'from youtube_mcp.server import main' 'main()' > /opt/runtime/bin/youtube-studio-mcp && chmod 0555 /opt/runtime/bin/youtube-studio-mcp
 
+# Explicit --target consent only. Runtime keeps its original dependency set.
+FROM build AS consent-build
+RUN uv sync --locked --no-dev --extra provision --no-install-project --no-build --no-cache
+
+FROM base AS consent
+COPY --from=consent-build /opt/runtime /opt/runtime
+COPY src/youtube_mcp /opt/runtime/lib/python3.12/site-packages/youtube_mcp
+COPY deploy/consent.py /opt/consent.py
+USER 10001:10001
+ENTRYPOINT ["/opt/runtime/bin/python","-I","-B","-u","/opt/consent.py"]
+
 FROM base AS runtime
 LABEL org.opencontainers.image.source="https://github.com/sledgemasterrrr/youtube-mcp-server" \
       org.opencontainers.image.licenses="MIT"

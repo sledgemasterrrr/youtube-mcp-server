@@ -31,13 +31,17 @@ jobs:
       - name: Run tests with synthetic profiles
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
+          bash -n deploy/consent.sh
+          ruff check deploy/consent.py
           ruff check src tests
           ruff format --check src tests
           mypy
-          pytest -q
+          python -m pytest -q
           python tests/smoke.py
       - name: Build and smoke test without network access at runtime
         run: |
+          docker build --pull --target consent --tag local/yt-consent:initial .
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges --entrypoint /opt/runtime/bin/python local/yt-consent:initial -IB -c 'import google_auth_oauthlib.flow, youtube_mcp.auth, os; assert os.getuid()==10001'
           docker build --pull --tag local/publisher:test .
           sh deploy/smoke.sh local/publisher:test
 
