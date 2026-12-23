@@ -7,3 +7,4 @@
 !src/youtube_mcp/*.py
 !src/youtube_mcp/tools/*.py
 !src/youtube_mcp/utils/*.py
+!deploy/consent.py
