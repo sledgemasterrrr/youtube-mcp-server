@@ -40,3 +40,72 @@ jobs:
         run: |
           docker build --pull --tag local/publisher:test .
           sh deploy/smoke.sh local/publisher:test
+
+      - name: Record locked runtime dependency inventory
+        run: uv export --frozen --no-dev --no-emit-project --format cyclonedx1.5 --output-file sbom.cdx.json > /dev/null
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: runtime-sbom-${{ github.sha }}
+          path: sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: >-
+      github.repository == 'sledgemasterrrr/youtube-mcp-server' &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publisher-stable
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/sledgemasterrrr/youtube-mcp-server
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Build from trusted source and retest the exact local image
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker build --pull --label "org.opencontainers.image.revision=$GITHUB_SHA" -t local/publisher:release .
+          sh deploy/smoke.sh local/publisher:release
+      - name: Publish unique tags and advance stable only for current protected main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_current() {
+            test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq 'select(.protected) | .commit.sha')" = "$GITHUB_SHA"
+          }
+          if ! is_current; then
+            echo "Branch changed or protection unavailable" >&2
+            exit 1
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          unique="$GITHUB_SHA-$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          tag="$IMAGE:sha-$unique"
+          version_tag="$IMAGE:v$version-$unique"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker tag local/publisher:release "$tag"
+          docker tag local/publisher:release "$version_tag"
+          docker push "$tag"
+          docker push "$version_tag"
+          digest=$(docker image inspect "$tag" --format '{{index .RepoDigests 0}}')
+          [[ "$digest" =~ ^ghcr.io/sledgemasterrrr/youtube-mcp-server@sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$digest"
+          is_current
+          docker tag local/publisher:release "$IMAGE:stable"
+          docker push "$IMAGE:stable"
+          remote=$(docker buildx imagetools inspect "$IMAGE:stable" --format '{{.Manifest.Digest}}')
+          test "$IMAGE@$remote" = "$digest"
+          printf 'Source `%s`\n\nVersion `%s`\n\nRollback pin `%s`\n' "$GITHUB_SHA" "$version_tag" "$digest" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,106 @@
+name: private-youtube
+x-service: &service
+  image: ${YT_IMAGE:-ghcr.io/sledgemasterrrr/youtube-mcp-server:stable}
+  user: "10001:10001"
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 5m
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: 512m
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "3"
+
+services:
+  profile-a:
+    <<: *service
+    networks: [channel-a]
+    environment:
+      YT_CHANNEL_ID: ${YT_A_ID:?Set the expected channel ID}
+      YT_MODE: ${YT_A_MODE:-offline}
+      YT_ANALYTICS: "${YT_A_ANALYTICS:-0}"
+      YT_HTTP_HOST: profile-a:8000
+    volumes:
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/a/state
+        target: /state
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/a/secrets
+        target: /secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/a/media
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+  profile-b:
+    <<: *service
+    networks: [channel-b]
+    environment:
+      YT_CHANNEL_ID: ${YT_B_ID:?Set the expected channel ID}
+      YT_MODE: ${YT_B_MODE:-offline}
+      YT_ANALYTICS: "${YT_B_ANALYTICS:-0}"
+      YT_HTTP_HOST: profile-b:8000
+    volumes:
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/b/state
+        target: /state
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/b/secrets
+        target: /secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/b/media
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+  profile-c:
+    <<: *service
+    networks: [channel-c]
+    environment:
+      YT_CHANNEL_ID: ${YT_C_ID:?Set the expected channel ID}
+      YT_MODE: ${YT_C_MODE:-offline}
+      YT_ANALYTICS: "${YT_C_ANALYTICS:-0}"
+      YT_HTTP_HOST: profile-c:8000
+    volumes:
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/c/state
+        target: /state
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/c/secrets
+        target: /secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${YT_ROOT:?Set an absolute local path}/c/media
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+networks:
+  channel-a: {}
+  channel-b: {}
+  channel-c: {}
