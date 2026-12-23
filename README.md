@@ -1,272 +1,93 @@
-# YouTube MCP Server
+# Private YouTube MCP publisher
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/) server for the YouTube Data API v3, Analytics API, and Reporting API. Gives AI assistants full access to your YouTube channel — analytics, video management, comments, and more.
+Run one isolated service per YouTube channel. Each has its own finished media, private state, Google grant, MCP bearer and daily budgets. The [Compose example](compose.yaml) defines three profiles, defaults to offline mode and exposes no host ports. This fork handles YouTube only.
 
-**40 tools** covering:
-- Channel & video data
-- YouTube Analytics (performance, audience, retention, revenue)
-- Video publishing & playlist management
-- Transcript extraction
-- YouTube SEO (search suggestions, trending)
-- Comments
-- Bulk reporting
+Start with the [Unraid guide](deploy/UNRAID.md), [security model](SECURITY.md) and [breaking changes](CHANGELOG.md). Use a fresh state directory. Do not reuse upstream tokens, configuration or publishing commands.
 
-## Why This Server?
+## Test without Google
 
-Existing YouTube MCP servers focus narrowly on transcript scraping or basic search. This server covers **three YouTube APIs** and is the only open-source MCP server that provides:
+On Linux x86-64 with Python 3.12 and [uv](https://docs.astral.sh/uv/), run these commands from a clean checkout.
 
-- **YouTube Analytics API** — channel performance, top videos/Shorts, audience retention curves, traffic sources, demographics, revenue, day-of-week analysis
-- **YouTube Reporting API** — schedule and download bulk CSV reports
-- **Full Data API coverage** — not just read, but also upload videos, manage playlists, post comments, set thumbnails
-- **YouTube SEO tools** — autocomplete suggestions, trending videos, category discovery
-- **Dual transcript strategy** — official captions API for your own videos, `youtube-transcript-api` fallback for any public video
-- **Quota tracking** — client-side tracking with hard-fail protection so you don't silently exhaust your daily quota
-
-| Feature | This server | Others |
-|---------|------------|--------|
-| Analytics API (watch time, retention, CTR) | Yes | No |
-| Reporting API (bulk CSV exports) | Yes | No |
-| Video upload & management | Yes | Rare |
-| Playlist management | Yes | Rare |
-| Comments (read + write) | Yes | No |
-| SEO / trending / suggestions | Yes | No |
-| Transcript extraction | Yes | Yes |
-| Quota tracking | Yes | No |
-| Total tools | 40 | 1-5 |
-
-## Prerequisites
-
-- Python 3.11+
-- A Google Cloud project with YouTube APIs enabled
-- OAuth 2.0 credentials
-
-## Google Cloud Setup
-
-### 1. Create a Google Cloud Project
-
-1. Go to [Google Cloud Console](https://console.cloud.google.com/)
-2. Create a new project (or use an existing one)
-
-### 2. Enable APIs
-
-Enable all three APIs in **APIs & Services > Library**:
-
-- **YouTube Data API v3**
-- **YouTube Analytics API**
-- **YouTube Reporting API**
-
-### 3. Configure OAuth Consent Screen
-
-1. Go to **APIs & Services > OAuth consent screen**
-2. Set User Type to **External**
-3. Fill in the app name and required fields
-4. Add the Google account that **owns** your YouTube channel as a **test user**
-
-> **Important:** You must sign in with the Google account that **owns** the YouTube channel, not a manager. Only the owner account can access Analytics data.
-
-### 4. Create OAuth Credentials
-
-1. Go to **APIs & Services > Credentials**
-2. Click **Create Credentials > OAuth client ID**
-3. Application type: **Desktop app**
-4. Download the JSON file
-5. Save it as `~/.youtube-mcp/client_secret.json`
-
-Alternatively, set the `YOUTUBE_MCP_CLIENT_SECRET` environment variable to the path of your credentials file.
-
-## Installation
-
-```bash
-pip install youtube-studio-mcp
+```sh
+uv sync --locked --extra provision
+. .venv/bin/activate
+ruff check src tests
+ruff format --check src tests
+mypy
+pytest -q
+python tests/smoke.py
+uv audit --locked
+sh deploy/secrets-check.sh
 ```
 
-Or with uv:
+Unit tests use disposable files and fake HTTP clients. The smoke script exercises the installed command for three temporary profiles over Streamable HTTP and stdio with an outbound connection guard. [CI](.github/workflows/checks.yml) also runs the container with networking disabled. A successful dry run verifies local behavior only. Verify consent, eligibility, processing and actual visibility separately.
 
-```bash
-uv pip install youtube-studio-mcp
+| MCP tool | Available in | Effect |
+| --- | --- | --- |
+| `profile_status`, `dry_run_schedule` | All modes | Inspect budgets or validate and normalize a future time locally |
+| `seo_package` | All modes | Draft and score packaging from supplied text |
+| `verify_channel`, `video_status` | Read, stage, schedule | Verify the Google channel or inspect an owned video |
+| `seo_research` | Read, stage, schedule | Retrieve public evidence and optional channel history |
+| `channel_analytics` | Connected with Analytics enabled | Read traffic, search phrases, top videos and optional retention |
+| `preview_upload`, `job_status` | Stage, schedule | Save or inspect a local plan |
+| `preview_schedule` | Schedule | Read back an eligible staged video and save a separate release plan |
+| `execute_approved` | Stage, schedule | Attempt one exact operation approved by a local human |
+
+## Answer “What’s a good title for this?”
+
+Gather the actual facts, intended viewer and optionally a short transcript excerpt. Call `seo_research` with a topic, two-letter region and numeric YouTube category ID.
+
+```json
+{"query":"rail bridges","region":"US","category_id":"27","days":28}
 ```
 
-## MCP Client Configuration
+Cite the results with links, titles, channel names, dates and raw view counts. Separate the five most relevant recent topic results from the five newest category results. Region limits where a video is viewable. Category results can cover unrelated topics. Public counts are cumulative and sometimes hidden. Compare the owner's top videos by observed views and watch minutes within the requested window. The related subset shares at least one title word of three or more characters with the query. Describe patterns as hypotheses. Include actual YouTube search terms where available. State when history is unavailable. Empty data, disabled access, errors and reporting delays can all cause gaps. For retention, pass one owned `retention_video_id`.
 
-### Claude Desktop
-
-Add to your `claude_desktop_config.json`:
+Call `seo_package` separately using creator-supplied facts. Keep YouTube API data out of the rubric. The phrase, detail and extra tags must appear in the brief or transcript excerpt. Use a factual summary suitable for the draft description.
 
 ```json
 {
-  "mcpServers": {
-    "youtube": {
-      "command": "youtube-studio-mcp"
-    }
-  }
+  "phrase": "Rail bridges",
+  "detail": "Steel spans",
+  "audience": "modelers",
+  "facts": "Rail bridges carry freight across rivers. Steel spans transfer the load to piers. This scale model shows how the parts fit together.",
+  "extra_tags": ["scale model", "freight"],
+  "candidates": ["How steel spans support rail bridges"]
 }
 ```
 
-### Claude Code
+Present the recommended title, its rationale and score, two to four alternatives, description, tags and hashtags. The 100-point editorial checklist measures term overlap with the brief (25), topic placement (15), concrete detail (15), readability (15), explicit audience (10), restrained wording (10) and phrase coverage without repetition (10). It cannot establish factual truth, demand, ranking, click-through rate or predicted views. Review all claims. Refine the draft and rescore it if useful. No paid model, scraping, autocomplete service or stored research statistics are used. Neither SEO tool authorizes a write.
 
-Add to your MCP settings:
+[Search API](https://developers.google.com/youtube/data/reference/rest/v3/search/list) · [Channel reports](https://developers.google.com/youtube/analytics/channel_reports) · [Search terms](https://developers.google.com/youtube/analytics/dimensions#insightTrafficSourceDetail) · [Policy guide](https://developers.google.com/youtube/terms/developer-policies-guide)
+
+## Approve a private upload, then schedule it
+
+1. Verify the channel with `verify_channel`. Inspect the finished video. Place it in the correct staging directory. Use flat ASCII filenames beginning with a letter or digit and containing letters, digits, underscores, spaces or hyphens before the lowercase suffix. Accepted formats are MP4 up to 256 GiB and optional JPEG (.jpg) or PNG up to 2 MiB. Files receive basic signature checks. Validate encoding before staging.
+2. Call `preview_upload`. Supply a factual audience decision and realistic altered or synthetic media disclosure for each video. These fictional values illustrate the input shape.
 
 ```json
 {
-  "mcpServers": {
-    "youtube": {
-      "command": "youtube-studio-mcp"
-    }
-  }
+  "file":"Bridge cut.mp4",
+  "thumbnail":"Bridge cover.jpg",
+  "title":"How steel spans support rail bridges",
+  "description":"A scale model shows how a steel span transfers weight to piers.",
+  "tags":["rail bridges","steel spans"],
+  "category_id":"27",
+  "made_for_kids":false,
+  "synthetic_media":false
 }
 ```
 
-### With environment variables
+3. Review the entire immutable plan, channel and hashes in a trusted terminal. For Compose, use the appropriate service and full job ID. Never give the assistant terminal or Docker access to approve its own work.
 
-```json
-{
-  "mcpServers": {
-    "youtube": {
-      "command": "youtube-studio-mcp",
-      "env": {
-        "YOUTUBE_MCP_CLIENT_SECRET": "/path/to/client_secret.json",
-        "YOUTUBE_API_KEY": "your-api-key-for-public-data"
-      }
-    }
-  }
-}
+```sh
+docker compose exec profile-a youtube-studio-mcp approve --job "$JOB_ID"
 ```
 
-## First Run
+4. Type the displayed confirmation. Within 15 minutes call `execute_approved` with only `{"job_id":"<full approved ID>"}`. The server uploads privately with subscriber notifications disabled. It verifies the returned owner, disclosure and audience status and optionally applies the thumbnail after checking ownership. Inspect the result in Studio. Wait for processing.
+5. For a release, validate the time with `dry_run_schedule`. Call `preview_schedule` with the `stage_job_id` and `publish_at`. Use RFC 3339 seconds with an explicit offset or Z and more than five minutes of lead time. Check daylight saving time and the returned UTC instant. Only a processed, private upload staged here with unchanged metadata is eligible. Confirm in Studio it was never previously public.
+6. Approve the **new** job ID separately. Call `execute_approved` for that ID. The service rechecks ownership, metadata, status, ETag and time. It updates the status part only and reads back the schedule before reporting success. YouTube controls the release. Check Studio for restrictions and actual visibility. Use Studio for editing, cancellations or exceptions.
 
-On first use, the server will open a browser window for Google OAuth consent. Sign in with the account that owns your YouTube channel and grant the requested permissions. The token is saved to `~/.youtube-mcp/token.json` and auto-refreshes.
+If a request times out, inspect `job_status` and `video_status`. A state of `check_studio` means a write could be in progress or may already have succeeded. Never reset the ledger or retry with a renamed copy. See [recovery](deploy/UNRAID.md#recovery-and-updates).
 
-## Tools Reference
-
-### Auth & Setup (2 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_auth` | Initiate OAuth 2.0 flow |
-| `youtube_auth_status` | Check auth state and quota usage |
-
-### Channel & Video (3 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_get_channel` | Get channel details by ID, handle, or `mine=True` |
-| `youtube_list_videos` | List videos from a channel or playlist |
-| `youtube_get_video` | Get detailed video metadata and stats |
-
-### Search & SEO (4 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_search` | Search YouTube (100 quota units per call) |
-| `youtube_search_suggestions` | Get autocomplete suggestions (no quota cost) |
-| `youtube_trending` | Get trending videos by region/category |
-| `youtube_get_categories` | List video categories for a region |
-
-### Transcripts (2 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_get_transcript` | Get video transcript (official API or scraping fallback) |
-| `youtube_list_captions` | List caption tracks for own videos |
-
-### Analytics — Performance (4 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_analytics_overview` | Channel summary (views, watch time, subs, likes) |
-| `youtube_analytics_top_videos` | Top videos by views (excludes Shorts) |
-| `youtube_analytics_top_shorts` | Top Shorts by views |
-| `youtube_analytics_video_detail` | Daily metrics for a specific video |
-
-### Analytics — Audience (3 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_analytics_traffic_sources` | Traffic source breakdown |
-| `youtube_analytics_demographics` | Age and gender breakdown |
-| `youtube_analytics_geography` | Views by country |
-
-### Analytics — Schedule & Reach (3 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_analytics_daily` | Daily performance over time |
-| `youtube_analytics_day_of_week` | Average performance by weekday |
-| `youtube_analytics_content_type_breakdown` | Shorts vs long-form vs live comparison |
-
-### Analytics — Revenue & Retention (3 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_analytics_revenue` | Revenue breakdown (requires YouTube Partner Program) |
-| `youtube_analytics_revenue_by_video` | Per-video revenue |
-| `youtube_analytics_retention` | Audience retention curve for a video |
-
-### Publishing (4 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_upload_video` | Upload a video (1,600 quota units) |
-| `youtube_update_video` | Update video metadata |
-| `youtube_set_thumbnail` | Upload custom thumbnail |
-| `youtube_delete_video` | Delete a video |
-
-### Playlists (4 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_list_playlists` | List playlists for a channel |
-| `youtube_create_playlist` | Create a new playlist |
-| `youtube_add_to_playlist` | Add a video to a playlist |
-| `youtube_remove_from_playlist` | Remove a video from a playlist |
-
-### Comments (3 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_list_comments` | List comments on a video |
-| `youtube_post_comment` | Post a top-level comment |
-| `youtube_reply_to_comment` | Reply to a comment |
-
-### Bulk Reporting (5 tools)
-
-| Tool | Description |
-|------|-------------|
-| `youtube_reporting_list_types` | List available report types |
-| `youtube_reporting_create_job` | Schedule a daily report job |
-| `youtube_reporting_list_jobs` | List active reporting jobs |
-| `youtube_reporting_list_reports` | List generated reports for a job |
-| `youtube_reporting_download` | Download a report CSV |
-
-## Quota Management
-
-The YouTube Data API v3 has a default daily quota of **10,000 units**. This server tracks quota usage client-side and **hard-fails** when the quota is exhausted.
-
-Key costs:
-- Most read operations: **1 unit**
-- Search: **100 units**
-- Write operations: **50 units**
-- Video upload: **1,600 units**
-
-Use `youtube_auth_status` to check current quota usage.
-
-## Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `YOUTUBE_MCP_CLIENT_SECRET` | Path to `client_secret.json` |
-| `YOUTUBE_MCP_CONFIG_DIR` | Config directory (default: `~/.youtube-mcp`) |
-| `YOUTUBE_API_KEY` | API key for public-only operations |
-
-## Development
-
-```bash
-git clone https://github.com/pauling-ai/youtube-studio-mcp.git
-cd youtube-studio-mcp
-uv venv && uv pip install -e ".[dev]"
-.venv/bin/python -m pytest tests/ -v
-```
-
-## License
-
-MIT
+[Upload protocol](https://developers.google.com/youtube/data/guides/using_resumable_upload_protocol) · [Video publishing rules](https://developers.google.com/youtube/data/reference/rest/v3/videos) · [Status updates](https://developers.google.com/youtube/data/reference/rest/v3/videos/update)
