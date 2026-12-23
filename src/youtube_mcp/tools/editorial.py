@@ -34,6 +34,10 @@ class Brief(Input):
     def validate_text(self) -> "Brief":
         for text in [self.phrase, self.detail, self.audience, *self.candidates, *self.extra_tags]:
             require(clean(text) and "\n" not in text and text == text.strip() and words(text))
+        require(
+            self.facts.strip() and len(self.facts.strip().encode()) <= 5000,
+            "Invalid draft description",
+        )
         require(clean(self.facts) and clean(self.transcript_excerpt))
         require(words(self.phrase) != words(self.detail))
         require(

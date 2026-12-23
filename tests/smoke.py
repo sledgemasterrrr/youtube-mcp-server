@@ -8,7 +8,10 @@ import tempfile
 import time
 from pathlib import Path
 
+import anyio
 import httpx
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 
 def rpc(method, params):
@@ -41,6 +44,19 @@ def check(result, channel):
         "ownership_checked": False,
         "release_requested": False,
     }
+
+
+async def stdio_smoke(entry, env, channel):
+    params = StdioServerParameters(command=entry, args=["stdio"], env=env)
+    with anyio.fail_after(20):
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(reader, writer) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool("dry_run_schedule", DRY["params"]["arguments"])
+            assert not result.isError
+            check({"result": {"structuredContent": result.structuredContent}}, channel)
 
 
 def exercise(name, root):
@@ -113,11 +129,12 @@ Path(__file__).with_name('armed').touch()
             child.terminate()
             stdout, stderr = child.communicate(timeout=15)
             assert token.encode() not in stdout + stderr
+    anyio.run(stdio_smoke, entry, env, channel)
     assert (root / "armed").exists()
     assert not (root / "unexpected").exists()
     assert not (root / "state" / "oauth.json").exists()
     print(
-        f"Profile {name.upper()} | HTTP initialize, list, health, dry run OK | "
+        f"Profile {name.upper()} | HTTP initialize, list, health, stdio + HTTP dry runs OK | "
         "2099-04-03T17:30:00Z | 0 external connections, 0 writes"
     )
 

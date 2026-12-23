@@ -159,13 +159,17 @@ def history(api: YouTube, spec: History, query: str = "") -> Json:
     return out
 
 
-def research(api: YouTube, spec: Research) -> Json:
-    require(clean(spec.query) and spec.query.strip() and "\n" not in spec.query)
+def begin_research(api: YouTube) -> None:
     # Protect at least one complete publishing workflow on the same local budget.
     budget = quota(api.profile)
     minimum = 130 if api.profile.mode in {"stage", "schedule"} else 6
     require(int(budget["units_reserved"]) + minimum <= api.profile.units, "Research budget reached")
     api.verify()
+
+
+def research(api: YouTube, spec: Research) -> Json:
+    require(clean(spec.query) and spec.query.strip() and "\n" not in spec.query)
+    begin_research(api)
     now = datetime.now(UTC).replace(microsecond=0)
     since = (now - timedelta(days=spec.days)).isoformat().replace("+00:00", "Z")
     result: Json = {

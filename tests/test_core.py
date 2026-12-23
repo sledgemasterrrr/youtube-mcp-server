@@ -212,3 +212,31 @@ def test_future_only(value):
 def test_metadata_bounds(scenario, change):
     with pytest.raises((ValidationError, Refused)):
         pub.Upload.model_validate({**scenario[-1].model_dump(), **change})
+
+
+def test_purge_never_unfences_media(scenario, monkeypatch):
+    fake, api, stage, spec = scenario
+    staged(scenario)
+    from youtube_mcp.utils.quota import database
+
+    with database(api.profile) as db:
+        db.execute("UPDATE jobs SET created=0")
+    jobs.purge(api.profile)
+    with pytest.raises(Refused):
+        jobs.status(api.profile, stage.job_id)
+    again = pub.preview_upload(api.profile, spec)
+    jobs.approve(api.profile, again["job_id"])
+    with pytest.raises(Refused, match="Already attempted"):
+        pub.execute(api, stage)
+    assert len(fake.writes) == 3
+
+
+def test_consent_requires_separate_opt_in(profile, monkeypatch):
+    from youtube_mcp import server
+
+    monkeypatch.setattr(server.Profile, "load", lambda: profile)
+    monkeypatch.setattr(server.auth, "provision", lambda *_: pytest.fail("Unexpected consent"))
+    monkeypatch.setattr("sys.argv", ["youtube-studio-mcp", "provision"])
+    with pytest.raises(SystemExit) as error:
+        server.cli()
+    assert error.value.code == 2

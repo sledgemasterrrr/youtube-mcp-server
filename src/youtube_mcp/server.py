@@ -100,7 +100,7 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         if isinstance(request, research.Research):
             return research.research(api, request)
         if isinstance(request, research.History):
-            api.verify()
+            research.begin_research(api)
             return research.history(api, request)
         if name == "verify_channel":
             api.verify()
@@ -239,11 +239,21 @@ def cli() -> None:
         "--container", action="store_true", help="Bind inside an isolated Docker bridge"
     )
     parser.add_argument("--job")
+    parser.add_argument(
+        "--allow-scheduling-scope",
+        action="store_true",
+        help="Allow the broad youtube.force-ssl grant during desktop consent",
+    )
     args = parser.parse_args()
     p = Profile.load()
     quota(p)
     jobs.purge(p)
     if args.command == "provision":
+        if p.mode == "schedule" and not args.allow_scheduling_scope:
+            parser.error(
+                "Scheduling needs youtube.force-ssl, which also permits deletion. "
+                "Review the grant before using --allow-scheduling-scope."
+            )
         auth.provision(p)
         return
     if p.mode != "offline":

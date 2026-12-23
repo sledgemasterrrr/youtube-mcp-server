@@ -150,3 +150,26 @@ def test_readonly_youtube_evidence(profile, mode):
         assert history["related_top_videos"][0]["views"] == 41
         assert history["search_terms"][0]["insightTrafficSourceDetail"] == "rail bridges"
         assert history["retention"]["rows"][0]["audienceWatchRatio"] == 0.79
+
+
+@pytest.mark.parametrize("summary", [" " * 20, "🌉" * 1400])
+def test_reject_unpublishable_summary(profile, summary):
+    with pytest.raises(Refused, match="draft description"):
+        dispatch(
+            profile,
+            "seo_package",
+            {**BRIEF, "facts": summary, "transcript_excerpt": BRIEF["facts"]},
+        )
+
+
+@pytest.mark.parametrize(
+    "tool,args",
+    [
+        ("channel_analytics", {}),
+        ("seo_research", {"query": "rail", "region": "US", "category_id": "22"}),
+    ],
+)
+def test_reserve_budget_before_any_google_call(profile, tool, args):
+    with pytest.raises(Refused, match="Research budget"):
+        dispatch(replace(profile, units=129), tool, args)
+    assert quota(profile)["units_reserved"] == 0
