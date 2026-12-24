@@ -206,3 +206,81 @@ def test_hard_stop_reaps_worker_and_releases_lock(profile, monkeypatch):
     # guard must return before attempting any external request.
     monkeypatch.setenv("YT_UNITS", "100")
     assert server.dispatch(replace(profile, units=100), "channel_sync", {}) == {"state": "quota"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"privacyStatus": "public"},
+        {"privacyStatus": "unlisted"},
+        {"uploadStatus": "uploaded"},
+        {"uploadStatus": None},
+        {"publishAt": None},
+        {"publishAt": []},
+        {"publishAt": False},
+        {"publishAt": "2030-01-01T00:00:00.123Z"},
+        {"publishAt": "2029-12-01T00:00:00Z"},
+        {"publishAt": "2030-01-01T02:00:00"},
+        {"publishAt": "2030-01-01T02:00:00-00:00"},
+        {"publishAt": "2030-01-01T02:00:00+01:60"},
+        {"publishAt": "2030-02-30T02:00:00Z"},
+        {"publishAt": "2030-01-01T02:00:00.1234Z"},
+        {"publishAt": "9999-12-31T23:59:59-05:00"},
+    ],
+)
+def test_unknown_schedule(change):
+    checked = sync.datetime.fromisoformat("2030-01-01T00:00:00.123456Z")
+    status = dict(
+        privacyStatus="private", uploadStatus="processed", publishAt="2031-01-01T00:00:00Z"
+    )
+    assert sync.schedule_evidence(status | change, checked) == dict(
+        state="unknown", checkedAt="2030-01-01T00:00:00.123Z"
+    )
+
+
+def test_inventory_schedule_contract(profile, monkeypatch):
+    import json
+    from pathlib import Path
+
+    calls = []
+    ids = ["a" * 11, "b" * 11, "c" * 11]
+    valid = dict(privacyStatus="private", uploadStatus="processed")
+    items = [
+        dict(
+            id=vid,
+            snippet=dict(
+                channelId=profile.channel, title="Synthetic", publishedAt="2029-01-01T00:00:00Z"
+            ),
+            contentDetails=dict(duration="PT1S"),
+            status=status,
+        )
+        for vid, status in zip(
+            ids, [valid | dict(publishAt="2030-01-01T03:00:00.25+02:00"), valid, []], strict=True
+        )
+    ]
+
+    class Clock(sync.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            calls.append("clock")
+            return cls.fromisoformat("2030-01-01T00:00:00.123456Z")
+
+    def read(self, endpoint, **kwargs):
+        calls.append(endpoint)
+        if endpoint == "playlistItems":
+            return dict(items=[dict(contentDetails=dict(videoId=i)) for i in ids])
+        assert kwargs == dict(part="snippet,statistics,status,contentDetails", id=",".join(ids))
+        return dict(items=items)
+
+    monkeypatch.setattr(sync, "datetime", Clock)
+    monkeypatch.setattr(YouTube, "read", read)
+    with httpx.Client(trust_env=False) as http:
+        api = YouTube(profile, http)
+        result = sync.inventory(api, "uploads")
+        assert calls == ["playlistItems", "videos", "clock"]
+        assert result["state"] == "incomplete"
+        fixture = Path(__file__).parent / "fixtures" / "sync_schedule.json"
+        assert [v["schedule"] for v in result["videos"]] == json.loads(fixture.read_text())
+        items[0]["snippet"]["channelId"] = "UC" + "b" * 22
+        with pytest.raises(sync.Refused, match="identity"):
+            sync.inventory(api, "uploads")
