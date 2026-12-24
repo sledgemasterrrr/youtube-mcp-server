@@ -24,7 +24,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import Message, Receive, Scope, Send
 
-from youtube_mcp import auth, jobs
+from youtube_mcp import auth, jobs, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.tools import editorial, fresh, research, sync
@@ -85,6 +85,15 @@ def catalog(p: Profile) -> ToolMap:
             fresh.Proposal,
             "Plan a NEW upload for automatic PUBLIC release.",
         )
+        if standing.enabled(p):
+            entries["execute_standing"] = (
+                fresh.Delegated,
+                "Consume one exact owner-signed release capability.",
+            )
+            entries["stop_standing"] = (
+                standing.Stop,
+                "Persist a signed terminal lease revocation.",
+            )
         entries["execute_fresh"] = (fresh.Execute, "Submit one operator-approved public release.")
     if p.mode == "schedule":
         entries["preview_schedule"] = (
@@ -107,6 +116,8 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return jobs.status(p, request.job_id)
     if name == "channel_sync":
         return sync.bounded(p)
+    if isinstance(request, standing.Stop):
+        return standing.stop(p, request)
     with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
         api = YouTube(p, http)
         if isinstance(request, research.Research):
@@ -156,8 +167,11 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "execute_approved",
                         "preview_fresh",
                         "execute_fresh",
+                        "execute_standing",
+                        "stop_standing",
                     },
-                    destructiveHint=name in {"execute_approved", "execute_fresh"},
+                    destructiveHint=name
+                    in {"execute_approved", "execute_fresh", "execute_standing", "stop_standing"},
                     openWorldHint=True,
                 ),
             )
