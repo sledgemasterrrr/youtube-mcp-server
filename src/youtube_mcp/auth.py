@@ -118,7 +118,11 @@ def provision(p: Profile, *, forwarded: bool = False) -> None:
             authorization_prompt_message="Open privately on this Mac: {url}" if forwarded else None,
         )
         require(credentials.refresh_token and credentials.token)
-        require(sorted(credentials.granted_scopes or credentials.scopes or []) == scopes(p))
+        if forwarded and p.mode == "schedule":
+            # Isolated management consent needs affirmative server evidence.
+            require(not p.analytics and sorted(credentials.granted_scopes or []) == scopes(p))
+        else:
+            require(sorted(credentials.granted_scopes or credentials.scopes or []) == scopes(p))
         api = YouTube(p, client)
         api.token, api.expiry = credentials.token, time.time() + 600
         api.verify()

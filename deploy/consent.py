@@ -13,6 +13,7 @@ from pathlib import Path
 
 from youtube_mcp import auth
 from youtube_mcp.config import Profile, require
+from youtube_mcp.utils.quota import database
 
 PORT = 8765
 
@@ -59,8 +60,33 @@ def install(path: Path, data: dict[str, object]) -> None:
         os.close(fd)
 
 
+def candidate(root: Path, channel: str, raw: bytes, callback: Path) -> None:
+    require(os.environ.get("YT_MANAGEMENT_CONSENT") == "force-ssl")
+    require(os.environ.get("YT_MODE") == "schedule" and os.environ.get("YT_ANALYTICS") == "0")
+    require(root.is_absolute() and root.resolve(strict=True) == root)
+    info = root.stat()
+    require(info.st_uid == os.geteuid() and info.st_mode & 0o777 == 0o700)
+    require(not any(root.iterdir()))
+    for name in ("state", "media", "secrets"):
+        (root / name).mkdir(mode=0o700)
+    target = Profile(channel, root / "state", root / "media", root / "secrets", "schedule", False)
+    with database(target):
+        pass
+    _grant(target, raw, callback)
+
+
 def onboard(target: Profile, raw: bytes, callback: Path) -> None:
-    require(target.mode == "stage" and target.analytics and 0 < len(raw) <= 32768)
+    require(target.mode == "stage" and target.analytics)
+    _grant(target, raw, callback)
+
+
+def _grant(target: Profile, raw: bytes, callback: Path) -> None:
+    require(0 < len(raw) <= 32768)
+    if target.mode == "schedule":
+        require(not target.analytics and auth.scopes(target) == [auth.PREFIX + "youtube.force-ssl"])
+        require(not any(target.secrets.iterdir()))
+    else:
+        require(target.mode == "stage" and target.analytics)
     require(not os.path.lexists(target.state / "oauth.json"))
     with closing(
         sqlite3.connect((target.state / "publisher.sqlite").as_uri() + "?mode=ro", uri=True)
@@ -73,7 +99,12 @@ def onboard(target: Profile, raw: bytes, callback: Path) -> None:
         for name in ("state", "secrets", "media"):
             (root / name).mkdir(mode=0o700)
         stage = Profile(
-            target.channel, root / "state", root / "media", root / "secrets", "stage", True
+            target.channel,
+            root / "state",
+            root / "media",
+            root / "secrets",
+            target.mode,
+            target.analytics,
         )
         auth.save(stage.secrets / "desktop.json", json.loads(raw))
         config = auth.desktop(stage)
@@ -101,9 +132,17 @@ if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     try:
         require(os.geteuid() == 10001 and os.getegid() == 10001)
-        onboard(Profile.load(), sys.stdin.buffer.read(32769), Path("/handoff/callback.sock"))
+        callback = Path("/handoff/callback.sock")
+        raw = sys.stdin.buffer.read(32769)
+        if "YT_MANAGEMENT_CONSENT" in os.environ:
+            candidate(Path("/candidate"), os.environ["YT_CHANNEL_ID"], raw, callback)
+        else:
+            onboard(Profile.load(), raw, callback)
     except Exception:
         sys.exit(
             "Consent failed. Check stopped profile, ID, file ownership, scopes and SSH forwarding. No automatic retry."
         )
-    print("Verified channel and scopes. Initial grant installed. Runtime remains stopped.")
+    if "YT_MANAGEMENT_CONSENT" in os.environ:
+        print("Verified isolated management candidate. No runtime activated.")
+    else:
+        print("Verified channel and scopes. Initial grant installed. Runtime remains stopped.")
