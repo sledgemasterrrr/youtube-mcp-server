@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from youtube_mcp.api import DATA
+from youtube_mcp.api import DATA, Json
 from youtube_mcp.auth import PREFIX, scopes
 from youtube_mcp.config import CHANNEL, VIDEO, Profile, require
 from youtube_mcp.tools.queue_review import preserved
@@ -28,6 +28,13 @@ def candidate_only(profile: Profile, channel: str) -> None:
 def preflight(
     profile: Profile, pin: PrivateFixture, transport: httpx.BaseTransport, *, enabled: bool = False
 ) -> str:
+    _owned_fixture(profile, pin, transport, enabled=enabled)
+    return "blocked_missing_independent_owner_proof"
+
+
+def _owned_fixture(
+    profile: Profile, pin: PrivateFixture, transport: httpx.BaseTransport, *, enabled: bool
+) -> Json:
     """Exercise fixed reads only. Never load grant bytes or accept a decision as proof."""
     require(enabled is True and type(transport) is httpx.MockTransport)
     candidate_only(profile, pin.channel)
@@ -75,10 +82,10 @@ def preflight(
             and isinstance(result["items"], list)
             and len(result["items"]) == 1
         )
-        row = result["items"][0]
+        row: Json = result["items"][0]
         require(
             row["etag"] == pin.etag
             and preserved(row, pin.channel, pin.video) == pin.preserved_digest
         )
         require(row["status"]["privacyStatus"] == "private" and "publishAt" not in row["status"])
-    return "blocked_missing_independent_owner_proof"
+    return row
