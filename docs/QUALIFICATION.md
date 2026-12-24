@@ -20,4 +20,21 @@ The operator must have an authenticated SSH session **from the browser machine**
 
 The offline harness exercises exactly one processed private fixture titled PRIVATE QUALIFICATION FIXTURE. Embedding changes from enabled to disabled. The fixed phrase and exact video ID are entered locally. The decision binds the channel, ETag, current and target metadata digests, privacy and disclosure. A two-minute single-use decision is consumed before the conditional mock request. Any ambiguous result remains held. Tests use empty credential placeholders. Neither this terminal decision nor its database can authorize real HTTP.
 
-A live test is blocked. Before enabling one, independently verify a dedicated disposable video is unscheduled in Studio, obtain explicit approval of that ID and edit, and implement a verified candidate-only grant loader, trusted local approval entry point and separate live ledger. Require proof of disclosure and conditional update support, a private write echo and independent owned readback. An absent publishAt alone is insufficient. Never reuse an existing queue item or previously protected test clip. No public release, upload, deletion or automatic retry is part of this test.
+## Separate attended live command (disabled by default)
+
+No live validation has occurred. Only a trusted host owner can attest the fixture. The host administrator controls mounts and terminals. This cannot protect against a malicious administrator. Stop if an agent or an untrusted operator controls the decision surface. No automated answers, pasted scripts, recorded console, dashboard approval, remote bearer or shared host.
+
+1. After separate authorization use the isolated consent procedure above. Confirm that the candidate belongs to the selected channel and has no stage mounts. Keep the original candidate ledger permanently. Never clone or reset a candidate to retry.
+2. The owner independently verifies in Studio one purpose-made, never-published, processed, private, unscheduled video titled exactly `PRIVATE QUALIFICATION FIXTURE` with embedding enabled. Check disclosure and all queues. Exclude protected test clips and any existing content. Freeze edits. No upload is part of this command.
+3. On trusted storage outside the candidate, the owner supplies a single-link root-owned 0444 JSON file in a private directory. Its only keys are `purpose` (exactly `studio-disposable-never-public-unqueued-unscheduled-disable-embedding-v1`), `channel` and `video` (exact IDs), `client_sha256` (lowercase SHA-256 of the independently verified desktop client ID without newline), `disclosure` (Studio boolean) and `issued` (integer Unix seconds now). It expires in five minutes. Keep it private. No agent may issue it. The attestation supplies evidence when the list API omits disclosure or scheduling data.
+4. Use the reviewed local consent image ID with no ports or server. The operator may prepare this invocation. Only the owner controls the interactive session.
+
+```sh
+docker run -it --read-only --cap-drop ALL --security-opt no-new-privileges --log-driver none \
+  --mount "type=bind,src=$CANDIDATE_SLOT,dst=/candidate" \
+  --mount "type=bind,src=$OWNER_FILE,dst=/fixture.json,readonly" \
+  -e YT_CHANNEL_ID="$EXPECTED_CHANNEL_ID" -e YT_PRIVATE_QUALIFICATION=one-disposable-edit \
+  --entrypoint /opt/runtime/bin/python "$REVIEWED_IMAGE_ID" -I -B -m youtube_mcp.qualify_private --qualify-private
+```
+
+5. Review the printed channel, ID, disclosure, private status, before and after values, ETag, snapshot and deadline. Only embedding may change. The human enters the exact video ID and fixed phrase within two minutes. The command verifies ownership and snapshot again, commits a singleton held decision and attempts one status-only conditional PUT. It requires disclosure in the echo and independent owned readback. A missing explicit refresh scope, missing evidence or changed metadata blocks verification. Inspect Studio and the candidate database table `private_qualification` privately after any interruption. Never retry a held or verified attempt. Success cannot prove rejection of a stale If-Match condition. Production queue editing remains blocked pending separate conditional-conflict qualification.
