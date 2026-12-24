@@ -149,3 +149,28 @@ def recovery(plan: Review, rows: list[Json], checked: datetime) -> str:
     if all(observed):
         return "target_observed"
     return "partial_recovery" if any(observed) else "held"
+
+
+def conditional_status(change: Change, owned: Json) -> Json:
+    """Derive a status-only projection from an exact reviewed source. Never send here."""
+    source = change.source
+    require(source.provenance == "owner_reviewed_production")
+    require(re.fullmatch(VIDEO, source.video) and re.fullmatch(CHANNEL, source.channel))
+    require(
+        re.fullmatch(r'"[A-Za-z0-9_./+=-]{1,256}"', source.etag) and owned["etag"] == source.etag
+    )
+    require(preserved(owned, source.channel, source.video) == change.preserved_digest)
+    old = owned["status"]
+    require(old["privacyStatus"] == "private" and old["publishAt"])
+    require(
+        (change.privacy == "private" and bool(change.target))
+        or (change.privacy == "public" and change.target is None)
+    )
+    result = {
+        k: old[k]
+        for k in ("license", "embeddable", "publicStatsViewable", "selfDeclaredMadeForKids")
+    }
+    result["privacyStatus"] = change.privacy
+    if change.target:
+        result["publishAt"] = change.target
+    return result

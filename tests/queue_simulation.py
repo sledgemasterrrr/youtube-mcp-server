@@ -1,13 +1,15 @@
 """Offline protocol exercise. Excluded from runtime. Never accept an approval from a request."""
 
 import hashlib
+import re
+import secrets
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from youtube_mcp.config import Refused, require
+from youtube_mcp.config import VIDEO, Refused, require
 from youtube_mcp.jobs import canonical
 from youtube_mcp.tools.queue_review import Review, check_etag, recovery, review
 
@@ -23,7 +25,7 @@ class Simulator(Protocol):
         """Current verified channel and complete synthetic native queue."""
         ...
 
-    def replace_status(self, video: str, if_match: str, status: dict) -> dict:
+    def replace_status(self, video: str, if_match: str, status: dict, guard) -> dict:
         """Conditional single attempt. Return id, new etag and status including disclosure."""
         ...
 
@@ -183,10 +185,14 @@ def execute(path, intent, nonce, sim: Simulator, clock):
                     db.execute(
                         "INSERT INTO legs VALUES (?,?,?,NULL)", (key, i, clock().isoformat())
                     )
-                now = clock()
-                fresh(plan, now)
-                require(started <= now < deadline)
-                receipt = sim.replace_status(c.source.video, c.source.etag, body.copy())
+
+                def guard():
+                    now = clock()
+                    fresh(plan, now)
+                    require(started <= now < deadline)
+
+                guard()
+                receipt = sim.replace_status(c.source.video, c.source.etag, body.copy(), guard)
                 require(set(receipt) == {"id", "etag", "status"})
                 check_etag(receipt["etag"])
                 require(receipt["id"] == c.source.video and receipt["etag"] != c.source.etag)
@@ -217,3 +223,82 @@ def execute(path, intent, nonce, sim: Simulator, clock):
             # Never retry. A process crash leaves the precommitted state in SQLite.
             return state
         return state
+
+
+def conditional_edit(path, intent, nonce, profile, transport, inventory, clock):
+    """Only enter the HTTP adapter through the existing durable approval boundary."""
+    import httpx
+
+    from youtube_mcp import auth
+    from youtube_mcp.api import DATA, YouTube
+    from youtube_mcp.tools.queue_review import conditional_status
+    from youtube_mcp.utils.quota import COST, quota
+
+    require(type(transport) is httpx.MockTransport)
+    require(profile.mode == "schedule" and not profile.analytics and not profile.fresh_channel)
+    require(auth.scopes(profile) == [auth.PREFIX + "youtube.force-ssl"])
+    require(all(c.source.channel == profile.channel for c in intent.plan.changes))
+    require(intent.plan.action in {"reschedule", "post_now", "swap"})
+
+    class Conditional:
+        def __init__(self, client):
+            self.api = YouTube(profile, client)
+            # Only an ephemeral test principal. No token loader or refresh fallback.
+            self.api.token = secrets.token_hex(16)
+            self.api.expiry = float("inf")
+            self.index = 0
+
+        def snapshot(self):
+            ids = inventory()
+            require(type(ids) is tuple and 1 <= len(ids) <= 50 and len(set(ids)) == len(ids))
+            require(all(re.fullmatch(VIDEO, vid) for vid in ids))
+            require(all(c.source.video in ids for c in intent.plan.changes))
+            self.api.verify()
+            result = self.api.read("videos", part="snippet,status", id=",".join(ids))
+            items = result["items"]
+            require(
+                isinstance(items, list)
+                and len(items) == len(ids)
+                and not result.get("nextPageToken")
+            )
+            require({v["id"] for v in items} == set(ids))
+            for v in items:
+                require(v["snippet"]["channelId"] == profile.channel)
+                require(re.fullmatch(r'"[A-Za-z0-9_./+=-]{1,256}"', v["etag"]))
+            self.owned = {item["id"]: item for item in items}
+            return profile.channel, items
+
+        def replace_status(self, video, if_match, status, guard):
+            change = intent.plan.changes[self.index]
+            require(video == change.source.video and if_match == change.source.etag)
+            require(re.fullmatch(r'"[A-Za-z0-9_./+=-]{1,256}"', if_match))
+            require(canonical(status) == canonical(conditional_status(change, self.owned[video])))
+            remaining = len(intent.plan.changes) - self.index
+            reads = COST["channels.list"] + COST["videos.list"]
+            needed = remaining * COST["videos.update"] + (2 * remaining - 1) * reads
+            require(int(quota(profile)["units_reserved"]) + needed <= profile.units)
+            self.index += 1
+            quota(profile, "videos.update")
+            guard()
+            response = self.api.request(
+                "PUT",
+                DATA + "videos",
+                params={"part": "status"},
+                headers={"If-Match": if_match},
+                json={"id": video, "status": status},
+            )
+            require(response.status_code == 200)
+            resource = response.json()
+            require(
+                resource["id"] == video
+                and re.fullmatch(r'"[A-Za-z0-9_./+=-]{1,256}"', resource["etag"])
+            )
+            return {k: resource[k] for k in ("id", "etag", "status")}
+
+    with (
+        profile.exclusive(),
+        httpx.Client(
+            transport=transport, trust_env=False, follow_redirects=False, timeout=10
+        ) as client,
+    ):
+        return execute(path, intent, nonce, Conditional(client), clock)

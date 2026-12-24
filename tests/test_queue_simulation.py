@@ -27,7 +27,8 @@ class Fake:
         self.after_read()
         return CHANNEL, deepcopy(self.rows)
 
-    def replace_status(self, video, if_match, status):
+    def replace_status(self, video, if_match, status, guard):
+        guard()
         self.calls.append((video, if_match, status))
         current = next(r for r in self.rows if r["id"] == video)
         assert current["etag"] == if_match
@@ -194,3 +195,142 @@ def test_bad_second_leg_blocks_first(tmp_path):
     issue(path, invalid, "unexpected")
     assert run(path, invalid, fake, "unexpected") == "held"
     assert not fake.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "post_now",
+        "swap",
+        "scope",
+        "wrong_identity",
+        "low_budget",
+        "foreign",
+        "unquoted",
+        "conflict",
+        "timeout",
+        "redirect",
+        "lost_disclosure",
+        "drift",
+        "partial",
+        "unreviewed",
+        "delete",
+        "upload",
+        "missing",
+    ],
+)
+def test_conditional_protocol(tmp_path, profile, fault):
+    import json
+
+    import httpx
+
+    from tests.queue_simulation import conditional_edit
+    from youtube_mcp.config import Refused
+
+    action = (
+        "swap"
+        if fault in {"swap", "partial", "low_budget"}
+        else "post_now"
+        if fault == "post_now"
+        else "reschedule"
+    )
+    sources = tuple(
+        replace(s, etag=s.etag if fault == "unquoted" else f'"{s.etag}"')
+        for s in ((FIRST, SECOND) if action == "swap" else (FIRST,))
+    )
+    fake = Fake(sources)
+    plan = review(
+        CHANNEL, action, sources, fake.rows, NOW, NOW, target=B if action == "reschedule" else None
+    )
+    path = tmp_path / "ledger.sqlite"
+    setup(path)
+    intent = Intent(plan, (True,) * len(sources))
+    issue(path, intent, purpose="PUBLIC NOW" if action == "post_now" else action)
+    p = replace(profile, analytics=False, mode="stage" if fault == "scope" else "schedule")
+    if fault == "low_budget":
+        p = replace(p, units=80)
+    writes = []
+    reads = []
+
+    def http(request):
+        assert request.url.host == "youtube.googleapis.com"
+        assert request.headers["authorization"].startswith("Bearer ")
+        if request.method == "GET":
+            reads.append(request.url.path)
+            if request.url.path == "/youtube/v3/channels":
+                assert request.url.params["mine"] == "true"
+                return httpx.Response(
+                    200, json={"items": [{"id": "other" if fault == "wrong_identity" else CHANNEL}]}
+                )
+            assert request.url.path == "/youtube/v3/videos"
+            assert request.url.params["part"] == "snippet,status"
+            rows = deepcopy(fake.rows)
+            if fault == "foreign":
+                rows[0]["snippet"]["channelId"] = "other"
+            if writes and fault == "drift":
+                rows[0]["status"]["embeddable"] = False
+            return httpx.Response(200, json={"items": rows})
+        writes.append(request.method)
+        assert request.method == "PUT" and request.url.path == "/youtube/v3/videos"
+        assert dict(request.url.params) == {"part": "status"}
+        payload = json.loads(request.content)
+        assert set(payload) == {"id", "status"}
+        current = next(v for v in fake.rows if v["id"] == payload["id"])
+        assert request.headers["If-Match"] == current["etag"]
+        assert "containsSyntheticMedia" not in payload["status"]
+        assert payload["status"]["publicStatsViewable"] is False
+        assert payload["status"]["embeddable"] is True
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT count(*) FROM legs WHERE receipt IS NULL").fetchone() == (1,)
+        if fault == "conflict" or (fault == "partial" and len(writes) == 2):
+            return httpx.Response(412)
+        if fault == "redirect":
+            return httpx.Response(307, headers={"Location": "https://example.invalid/"})
+        current["etag"] = '"next-version"'
+        current["status"].pop("publishAt")
+        current["status"].update(payload["status"])
+        if fault == "timeout":
+            raise httpx.ReadTimeout("synthetic")
+        echo = deepcopy(current)
+        if fault != "lost_disclosure":
+            echo["status"]["containsSyntheticMedia"] = True
+        return httpx.Response(200, json=echo)
+
+    if fault in {"delete", "upload"}:
+        intent = replace(intent, plan=replace(plan, action=fault))
+    if fault == "unreviewed":
+        intent = replace(intent, disclosures=(False,))
+
+    def invoke():
+        return conditional_edit(
+            path,
+            intent,
+            "fixture",
+            p,
+            httpx.MockTransport(http),
+            lambda: None if fault == "missing" else tuple(s.video for s in sources),
+            lambda: NOW,
+        )
+
+    if fault in {"scope", "delete", "upload"}:
+        with pytest.raises(Refused):
+            invoke()
+        assert not reads and not writes
+        return
+    expected = {
+        "ok": "confirmed",
+        "post_now": "confirmed",
+        "swap": "confirmed",
+        "partial": "partial_recovery",
+        "unreviewed": "refused",
+    }.get(fault, "held")
+    assert invoke() == expected
+    before = len(reads)
+    assert invoke() == "refused"
+    assert len(reads) == before
+    assert len(writes) == (
+        0
+        if fault in {"low_budget", "wrong_identity", "foreign", "unquoted", "missing", "unreviewed"}
+        else len(sources)
+    )
