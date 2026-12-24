@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -21,7 +22,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
 from youtube_mcp import auth, jobs, standing
@@ -213,6 +214,8 @@ def protocol(p: Profile) -> Server[Any, Any]:
 
 class PrivateHTTP:
     def __init__(self, p: Profile, port: int):
+        self.profile = p
+        self.bulk_lock = threading.Lock()
         self.authorization = p.bearer()
         self.hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
         if host := os.getenv("YT_HTTP_HOST"):
@@ -239,6 +242,56 @@ class PrivateHTTP:
 
         self.lifecycle = Starlette(lifespan=lifespan)
 
+    async def binary(self, headers: Headers, receive: Receive) -> Response:
+        def one(name: str) -> str:
+            values = headers.getlist(name)
+            require(len(values) == 1)
+            return values[0]
+
+        def number(name: str) -> int:
+            value = one(name)
+            require(re.fullmatch(r"0|[1-9][0-9]{0,9}", value))
+            return int(value)
+
+        require(
+            one("content-type") == "application/octet-stream"
+            and "transfer-encoding" not in headers
+            and "content-encoding" not in headers
+        )
+        length = number("content-length")
+        if not 0 < length <= intake.BULK:
+            return Response(status_code=413)
+        channel = one("x-media-channel")
+        require(channel == self.profile.channel)
+        data = bytearray()
+        with anyio.fail_after(30):
+            while True:
+                msg = await receive()
+                require(msg["type"] == "http.request")
+                part = msg.get("body", b"")
+                require(len(part) <= length - len(data))
+                data.extend(part)
+                if not msg.get("more_body", False):
+                    break
+        require(len(data) == length)
+        request = intake.Binary(
+            channel=channel,
+            sha256=one("x-media-sha256"),
+            ticket=one("x-media-ticket"),
+            offset=number("x-media-offset"),
+            length=number("x-media-length"),
+            checksum=one("x-media-checksum"),
+            data=bytes(data),
+        )
+
+        def save() -> int:
+            with self.profile.exclusive():
+                return int(intake.handle(self.profile, request)["offset"])
+
+        return JSONResponse(
+            {"offset": await anyio.to_thread.run_sync(save)}, headers={"Cache-Control": "no-store"}
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.lifecycle(scope, receive, send)
@@ -257,6 +310,23 @@ class PrivateHTTP:
             response = Response(status_code=400)
         elif scope["path"] == "/health" and scope["method"] == "GET":
             response = Response(status_code=204)
+        elif (
+            scope["path"] == "/private/media-block"
+            and scope.get("raw_path") == b"/private/media-block"
+            and intake.enabled(self.profile)
+            and os.getenv("YT_BINARY_CHANNEL") == self.profile.channel
+        ):
+            if scope["method"] != "POST" or origins:
+                response = Response(status_code=403)
+            elif not self.bulk_lock.acquire(blocking=False):
+                response = Response(status_code=429)
+            else:
+                try:
+                    response = await self.binary(headers, receive)
+                except Exception:
+                    response = Response(status_code=400)
+                finally:
+                    self.bulk_lock.release()
         elif scope["path"] != "/mcp":
             response = Response(status_code=404)
         elif scope["method"] != "POST":

@@ -31,6 +31,15 @@ class Finish(Begin):
     ticket: str = Field(pattern=HEX)
 
 
+BULK = 4 * 1024**2
+
+
+class Binary(Finish):
+    offset: int = Field(ge=0)
+    checksum: str = Field(pattern=HEX)
+    data: bytes = Field(min_length=1, max_length=BULK)
+
+
 class Chunk(Finish):
     offset: int = Field(ge=0)
     data: str = Field(min_length=1, max_length=43692)
@@ -70,6 +79,7 @@ def handle(p: Profile, r: Begin) -> Json:
         require(secrets.compare_digest(ticket, r.ticket))
     tmp = ROOT / ("." + ticket + ".part")
     if sealed:
+        require(not isinstance(r, Binary))
         meta = final.lstat()
         with opened(p.media, final.name) as verified:
             require(verified.digest == r.sha256)
@@ -91,12 +101,13 @@ def handle(p: Profile, r: Begin) -> Json:
             and meta.st_size <= r.length
         )
         size = meta.st_size
-        if isinstance(r, Chunk):
-            block = base64.b64decode(r.data, validate=True)
+        if isinstance(r, (Chunk, Binary)):
+            width = BULK if isinstance(r, Binary) else BLOCK
+            block = r.data if isinstance(r, Binary) else base64.b64decode(r.data, validate=True)
             require(
                 r.offset <= size
                 and r.offset % BLOCK == 0
-                and len(block) == min(BLOCK, r.length - r.offset)
+                and len(block) == min(width, r.length - r.offset)
                 and len(block) > 0
             )
             require(hashlib.sha256(block).hexdigest() == r.checksum)
