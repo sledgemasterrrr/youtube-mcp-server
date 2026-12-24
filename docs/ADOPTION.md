@@ -1,0 +1,7 @@
+# Existing private video review
+
+Unregistered and disabled. Call only under the stage profile lock with authenticated owned reads. Never submit this item through fresh upload. Keep the old manual ledger intact, block competing submissions by native ID, media digest and time, and reconcile every prior hold independently.
+
+Two trusted independent records must be supplied outside the request in protected read-only profile secrets. See the synthetic test for exact fields. native-origin.json must come from an independently verified production upload receipt binding the original file SHA-256 to this video and channel. The API filename and size are corroboration only. Never backfill proof from a matching title or filename. native-inventory.json must cover the master queue, previous attempts and all external schedulers, with independent never-public and unscheduled evidence, exact status and snippet digest, ETag and target. Missing disclosure or incomplete history blocks review.
+
+This produces a non-executable plan only. No queue registration or claims. A future integration must verify authenticated issuers, reserve atomically, obtain separate exact owner approval and refresh ownership and conflict evidence. Existing upload-only consent cannot call videos.update. Use a separate isolated youtube.force-ssl grant only with informed owner consent for its deletion-capable authority. Require qualified conditional updates, status preservation and independent readback. Hold ambiguous results without retries.
