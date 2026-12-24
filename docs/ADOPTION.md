@@ -1,0 +1,21 @@
+# Existing private video review
+
+Registered only under explicit per-channel opt-in. Disabled by default. Call only under the stage profile lock with authenticated owned reads. Never submit this item through fresh upload. Keep the old manual ledger intact, block competing submissions by native ID, media digest and time, and reconcile every prior hold independently.
+
+Two trusted independent records must be supplied outside the request in protected read-only profile secrets. See the synthetic test for exact fields. native-origin.json must come from an independently verified production upload receipt binding the original file SHA-256 to this video and channel. The API filename and size are corroboration only. Never backfill proof from a matching title or filename. native-inventory.json must cover the master queue, previous attempts and all external schedulers, with independent never-public and unscheduled evidence, exact status and snippet digest, ETag and target. Missing disclosure or incomplete history blocks review.
+
+This produces a non-executable plan only. No queue registration or claims. A future integration must verify authenticated issuers, reserve atomically, obtain separate exact owner approval and refresh ownership and conflict evidence. Existing upload-only consent cannot call videos.update. Use a separate isolated youtube.force-ssl grant only with informed owner consent for its deletion-capable authority. Require qualified conditional updates, status preservation and independent readback. Hold ambiguous results without retries.
+
+## Candidate transport checkpoint
+
+adopt_schedule.schedule is unregistered and hard locked to MockTransport. It reuses candidate_only, the exact management refresh checks, local root-owned attestation reader and bound SQLite ledger. It submits one simulated conditional snippet and status change and checks both echo and owned readback. It leaves a durable hold on every uncertain response. No stage job transition occurs.
+
+Production requires a separate owner-authorized management candidate, verified stale If-Match rejection and preservation of localized metadata, an isolated broker for authenticated review evidence, a dedicated owner decision surface distinct from fixture qualification, and a durable master queue reservation covering video, file and slot. The decision binds channel, measured digest, current snapshot, ETag and exact PUT body. Verify it independently with a short expiry. Never supply a production decision through the private fixture dialog. Replace the mock gate only after these controls are reviewed. No bearer, manual hold or previous upload approval authorizes this action.
+
+## Dashboard MCP handoff
+
+Set YT_NATIVE_REVIEW_CHANNEL equal to the exact stage channel only after separate rollout approval. The authenticated tools/list entry prepare_native_draft accepts exactly channel (bound channel ID), video (11-character native ID), target (UTC YYYY-MM-DDTHH:MM:SSZ over one hour ahead). Call through the existing profile-specific connection. Never send file paths, grants or management claims in arguments.
+
+Without current management evidence the response is state blocked, management unverified, channel and executable false. Missing provenance or invalid evidence may instead produce an MCP error. Treat all failures as blocked. Success returns state review_only, management attested, privacy private, processing processed, channel, video, sha256, etag, snapshot, target, expires (Unix seconds) and executable false. Reject expired or mismatched results. Never infer authorization or call upload as fallback.
+
+A separate trusted candidate broker must independently refresh the exact management scope and verify channels.list mine before atomically exporting native-capability.json with only purpose verified-management-readback-v1, channel, scopes (one exact full youtube.force-ssl scope URI) and checked (integer Unix seconds). Maximum age 30 seconds. Use protected single-link mode 0600 files owned by the runtime UID on a read-only secrets mount. Only the trusted issuer may write. No issuer is installed here. Never mount candidate credentials or accept a client assertion. The receipt attests a recent check only. The stage client independently verifies its own channel and reads the native video. No management mutation is registered.

@@ -27,7 +27,7 @@ from starlette.types import Message, Receive, Scope, Send
 from youtube_mcp import auth, jobs
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
-from youtube_mcp.tools import editorial, fresh, research, sync
+from youtube_mcp.tools import adoption, editorial, fresh, research, sync
 from youtube_mcp.tools import publishing as pub
 from youtube_mcp.utils.quota import quota
 
@@ -80,6 +80,11 @@ def catalog(p: Profile) -> ToolMap:
                 ),
             }
         )
+    if adoption.enabled(p):
+        entries["prepare_native_draft"] = (
+            adoption.Prepare,
+            "Review one owned private draft. No schedule, upload or approval.",
+        )
     if p.fresh_enabled:
         entries["preview_fresh"] = (
             fresh.Proposal,
@@ -109,6 +114,8 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return sync.bounded(p)
     with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
         api = YouTube(p, http)
+        if isinstance(request, adoption.Prepare):
+            return adoption.prepare(api, request)
         if isinstance(request, research.Research):
             return research.research(api, request)
         if isinstance(request, research.History):
