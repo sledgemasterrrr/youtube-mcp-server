@@ -87,6 +87,17 @@ def case(profile, monkeypatch, letter="a", failure=""):
         )
         item = dict(id="abcdefghijk", snippet=dict(channelId=channel), status=status)
         if req.method == "PUT":
+            if failure in ("long_final", "expired_final", "long_lost"):
+                if req.headers["Content-Range"].startswith("bytes 0-"):
+                    assert req.content == DATA[:24]
+                    clock[0] += 31 if failure == "expired_final" else 20
+                    return httpx.Response(308, headers={"range": "bytes=0-23"})
+                assert req.content == DATA[24:]
+                clock[0] += 55
+                if failure == "long_lost":
+                    raise httpx.ReadTimeout("ambiguous")
+                status["containsSyntheticMedia"] = True
+                return httpx.Response(201, json=item)
             if failure in ("chunk_expiry", "chunk_lead"):
                 assert req.content == DATA[:16]
                 clock[0] += 900 if failure == "chunk_expiry" else 120

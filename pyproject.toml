@@ -9,6 +9,7 @@ description = "Single-channel, operator-approved YouTube publishing for private 
 requires-python = ">=3.12,<3.13"
 license = "MIT"
 dependencies = [
+    "cryptography==51.0.1",
     "mcp>=1.30,<2",
     "anyio>=4.12,<5",
     "httpx>=0.28,<1",

@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from youtube_mcp import jobs
+from youtube_mcp import jobs, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, require
 from youtube_mcp.media import opened
@@ -27,6 +27,10 @@ class Execute(Job):
     channel: str
     publish_at: str
     confirm: Literal["SCHEDULE PUBLIC"]
+
+
+class Delegated(Execute):
+    proof: standing.Proof
 
 
 def preview(p: Profile, request: Proposal) -> Json:
@@ -69,7 +73,9 @@ def execute(api: YouTube, request: Execute) -> Json:
     require(plan["action"] == "fresh" and target == plan["publish_at"])
     if row["state"] in {"check_studio", "scheduled_processing_unverified", "scheduled_processed"}:
         return row
-    require(row["state"] == "approved")
+    proof = request.proof if isinstance(request, Delegated) else None
+    require(row["state"] == ("preview" if proof else "approved"))
+    created = jobs.record(p, job)["created"] if proof else 0
     require(
         plan["intent"] == "NEW_PRODUCTION_PUBLIC_RELEASE"
         and plan["privacy"] == "private"
@@ -80,6 +86,8 @@ def execute(api: YouTube, request: Execute) -> Json:
     def guard() -> None:
         require(time.time() < row["expires_unix"], "Approval expired")
         jobs.fresh_deadline(target)
+        if proof:
+            standing.guard(p, plan, proof, created)
 
     guard()
     with opened(p.media, spec.file) as video:
@@ -94,12 +102,17 @@ def execute(api: YouTube, request: Execute) -> Json:
         metadata = spec.metadata()
         metadata["status"]["publishAt"] = target
         guard()
-        jobs.claim(p, job, "upload:" + video.digest, target)
+        if proof:
+            standing.reserve(p, plan, proof, created, video.digest)
+        else:
+            jobs.claim(p, job, "upload:" + video.digest, target)
         # From here even a timeout is an uncertain public commitment.
         uploaded = api.upload(video, metadata, guard=guard)
         video_id = uploaded["id"]
+        # The final PUT was admitted while fresh. Only reconcile its receipt from here.
         jobs.progress(p, job, video_id, "check_studio")
-        guard()
+        if proof is None:
+            guard()
         require(uploaded["snippet"]["channelId"] == p.channel)
         verify_status(uploaded["status"], spec, target)
         require(uploaded["status"]["containsSyntheticMedia"] is spec.synthetic_media)
@@ -111,7 +124,8 @@ def execute(api: YouTube, request: Execute) -> Json:
         live = owned["status"]
         verify_status(live, spec, target)
         require(live["uploadStatus"] in {"uploaded", "processed"})
-        guard()
+        if proof is None:
+            guard()
         result = (
             "scheduled_processed"
             if live["uploadStatus"] == "processed"
