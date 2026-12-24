@@ -229,14 +229,19 @@ def conditional_edit(path, intent, nonce, profile, transport, inventory, clock):
     """Only enter the HTTP adapter through the existing durable approval boundary."""
     import httpx
 
-    from youtube_mcp import auth
     from youtube_mcp.api import DATA, YouTube
+    from youtube_mcp.management import candidate_only
     from youtube_mcp.tools.queue_review import conditional_status
     from youtube_mcp.utils.quota import COST, quota
 
     require(type(transport) is httpx.MockTransport)
-    require(profile.mode == "schedule" and not profile.analytics and not profile.fresh_channel)
-    require(auth.scopes(profile) == [auth.PREFIX + "youtube.force-ssl"])
+    require(intent.plan.changes)
+    candidate_only(profile, intent.plan.changes[0].source.channel)
+    # A synthetic decision must never reserve against a provisioned profile.
+    require(not any(profile.secrets.iterdir()))
+    require(
+        {entry.name for entry in profile.state.iterdir()} <= {"publisher.lock", "publisher.sqlite"}
+    )
     require(all(c.source.channel == profile.channel for c in intent.plan.changes))
     require(intent.plan.action in {"reschedule", "post_now", "swap"})
 

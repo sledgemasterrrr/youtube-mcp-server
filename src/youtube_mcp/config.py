@@ -60,9 +60,16 @@ class Profile:
     def load(cls) -> "Profile":
         env = os.environ
         require(env.get("YT_ANALYTICS", "0") in {"0", "1"})
+        state = Path(env.get("YT_STATE", "/state"))
+        try:
+            (state / "management-grant.json").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise Refused("Management candidates cannot start the publisher")
         return cls(
             env["YT_CHANNEL_ID"],
-            Path(env.get("YT_STATE", "/state")),
+            state,
             Path(env.get("YT_MEDIA", "/media")),
             Path(env.get("YT_SECRETS", "/secrets")),
             env.get("YT_MODE", "offline"),
