@@ -170,17 +170,23 @@ def test_isolated_candidate(tmp_path, profile, monkeypatch, failure, capsys):
             media=root / "media",
             analytics=False,
         )
-        assert auth.load(target)["scopes"] == scopes
-        assert (target.state / "oauth.json").stat().st_mode & 0o777 == 0o600
+        grant = target.state / "management-grant.json"
+        assert json.loads(grant.read_text())["scopes"] == scopes
+        assert grant.stat().st_mode & 0o777 == 0o600
+        assert not (target.state / "oauth.json").exists()
+        monkeypatch.setenv("YT_STATE", str(target.state))
+        with pytest.raises(Refused, match="Management candidates"):
+            type(target).load()
         assert not (target.secrets / "mcp.token").exists()
-        with pytest.raises(Refused):
-            auth.load(replace(target, mode="stage"))
+        with pytest.raises(FileNotFoundError):
+            auth.load(target)
         with pytest.raises(Refused):
             attempt()
     else:
         with pytest.raises(Refused):
             attempt()
         assert not (root / "state/oauth.json").exists()
+        assert not (root / "state/management-grant.json").exists()
         assert not (root / "secrets/desktop.json").exists()
     assert all(
         p.read_bytes() == b"unchanged"

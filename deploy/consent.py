@@ -124,7 +124,11 @@ def _grant(target: Profile, raw: bytes, callback: Path) -> None:
         if not os.path.lexists(existing):
             install(existing, {"installed": config})
         require(auth.desktop(target) == config)
-        install(target.state / "oauth.json", record)
+        if target.mode == "schedule":
+            require(record["channel"] == target.channel and record["scopes"] == auth.scopes(target))
+            install(target.state / "management-grant.json", record)
+        else:
+            install(target.state / "oauth.json", record)
 
 
 if __name__ == "__main__":
