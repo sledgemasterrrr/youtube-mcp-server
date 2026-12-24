@@ -109,8 +109,10 @@ def execute(api: YouTube, request: Execute) -> Json:
         # From here even a timeout is an uncertain public commitment.
         uploaded = api.upload(video, metadata, guard=guard)
         video_id = uploaded["id"]
+        # The final PUT was admitted while fresh. Only reconcile its receipt from here.
         jobs.progress(p, job, video_id, "check_studio")
-        guard()
+        if proof is None:
+            guard()
         require(uploaded["snippet"]["channelId"] == p.channel)
         verify_status(uploaded["status"], spec, target)
         require(uploaded["status"]["containsSyntheticMedia"] is spec.synthetic_media)
@@ -122,7 +124,8 @@ def execute(api: YouTube, request: Execute) -> Json:
         live = owned["status"]
         verify_status(live, spec, target)
         require(live["uploadStatus"] in {"uploaded", "processed"})
-        guard()
+        if proof is None:
+            guard()
         result = (
             "scheduled_processed"
             if live["uploadStatus"] == "processed"

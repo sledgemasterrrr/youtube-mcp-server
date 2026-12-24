@@ -15,6 +15,10 @@ from youtube_mcp.config import Refused
     "fault",
     [
         "ok",
+        "long_final",
+        "expired_final",
+        "long_lost",
+        "expired_start",
         "lost",
         "disabled",
         "old",
@@ -28,6 +32,8 @@ from youtube_mcp.config import Refused
     ],
 )
 def test_live_boundary_synthetic(profile, monkeypatch, fault):
+    if fault in ("long_final", "expired_final", "long_lost"):
+        monkeypatch.setattr("youtube_mcp.media.CHUNK", 24)
     p, api, r, args, calls, clock = case(profile, monkeypatch, failure=fault)
     monkeypatch.setattr(server, "YouTube", lambda *args: api)
     lab = test_standing_policy.TestStanding()
@@ -67,16 +73,26 @@ def test_live_boundary_synthetic(profile, monkeypatch, fault):
     def submit():
         return server.dispatch(p, "execute_standing", dict(**r.model_dump(), proof=data))
 
-    if fault == "ok":
+    if fault == "expired_start":
+        upload = api.upload
+
+        def delayed(*a, **kw):
+            clock[0] += 31
+            return upload(*a, **kw)
+
+        monkeypatch.setattr(api, "upload", delayed)
+    if fault in ("ok", "long_final"):
         assert submit()["state"] == "scheduled_processing_unverified"
     else:
         with pytest.raises((Refused, httpx.ReadTimeout, FileNotFoundError, sqlite3.IntegrityError)):
             submit()
-    if fault in ("ok", "lost", "slow"):
+    if fault in ("ok", "lost", "slow", "long_final", "expired_final", "long_lost", "expired_start"):
         assert submit()["state"] == (
-            "scheduled_processing_unverified" if fault == "ok" else "check_studio"
+            "scheduled_processing_unverified" if fault in ("ok", "long_final") else "check_studio"
         )
-        assert calls.count("POST") == 1
+        assert calls.count("POST") == (0 if fault == "expired_start" else 1)
+        if fault in ("long_final", "expired_final", "long_lost"):
+            assert calls.count("PUT") == (1 if fault == "expired_final" else 2)
     else:
         assert "POST" not in calls
         assert jobs.status(p, r.job_id)["state"] == ("approved" if fault == "manual" else "preview")
