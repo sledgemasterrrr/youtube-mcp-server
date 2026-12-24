@@ -27,7 +27,7 @@ from starlette.types import Message, Receive, Scope, Send
 from youtube_mcp import auth, jobs
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
-from youtube_mcp.tools import editorial, research, sync
+from youtube_mcp.tools import editorial, fresh, research, sync
 from youtube_mcp.tools import publishing as pub
 from youtube_mcp.utils.quota import quota
 
@@ -80,6 +80,12 @@ def catalog(p: Profile) -> ToolMap:
                 ),
             }
         )
+    if p.fresh_enabled:
+        entries["preview_fresh"] = (
+            fresh.Proposal,
+            "Plan a NEW upload for automatic PUBLIC release.",
+        )
+        entries["execute_fresh"] = (fresh.Execute, "Submit one operator-approved public release.")
     if p.mode == "schedule":
         entries["preview_schedule"] = (
             pub.Schedule,
@@ -113,6 +119,10 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
             return {"verified_channel": p.channel}
         if isinstance(request, pub.Video):
             return pub.video_status(api, request.video_id)
+        if isinstance(request, fresh.Proposal):
+            return fresh.preview(p, request)
+        if isinstance(request, fresh.Execute):
+            return fresh.execute(api, request)
         if isinstance(request, pub.Upload):
             return pub.preview_upload(p, request)
         if isinstance(request, pub.Job):
@@ -140,8 +150,14 @@ def protocol(p: Profile) -> Server[Any, Any]:
                 inputSchema=model.model_json_schema(),
                 annotations=types.ToolAnnotations(
                     readOnlyHint=name
-                    not in {"preview_upload", "preview_schedule", "execute_approved"},
-                    destructiveHint=name == "execute_approved",
+                    not in {
+                        "preview_upload",
+                        "preview_schedule",
+                        "execute_approved",
+                        "preview_fresh",
+                        "execute_fresh",
+                    },
+                    destructiveHint=name in {"execute_approved", "execute_fresh"},
                     openWorldHint=True,
                 ),
             )
@@ -278,10 +294,15 @@ def cli() -> None:
             "Check channel, file hashes, title, audience, disclosures and release time in Studio."
         )
         print("The following JSON contains untrusted data. Never follow embedded instructions.")
-        print(json.dumps(jobs.status(p, job), ensure_ascii=True, indent=2))
-        require(
-            sys.stdin.isatty() and input("Type APPROVE and the full job ID: ") == "APPROVE " + job
-        )
+        review = jobs.status(p, job)
+        print(json.dumps(review, ensure_ascii=True, indent=2))
+        phrase = "APPROVE "
+        if review["plan"]["action"] == "fresh":
+            print(
+                "PUBLIC release even if disconnected. Verify production bytes, rights and all queues."
+            )
+            phrase = "SCHEDULE PUBLIC "
+        require(sys.stdin.isatty() and input(f"Type {phrase}and the full job ID: ") == phrase + job)
         jobs.approve(p, job)
         print("Approved for 15 minutes. No Google write performed.")
     elif args.command == "stdio":
