@@ -73,14 +73,43 @@ class Profile:
             env.get("YT_FRESH_CHANNEL", ""),
         )
 
+    def hold(self) -> str | None:
+        path = self.state / "maintenance.hold"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        marker = secret(path)
+        require(re.fullmatch(self.channel + r":[0-9a-f]{32}", marker), "Invalid maintenance hold")
+        return marker
+
+    def require_active(self) -> None:
+        require(self.hold() is None, "Profile held for maintenance")
+
     @contextmanager
-    def exclusive(self) -> Iterator[None]:
+    def exclusive(self, *, identity_only: bool = False) -> Iterator[None]:
+        with self._lock():
+            if not identity_only:
+                self.require_active()
+            else:
+                self.hold()  # Reject corrupt or foreign markers even for qualification.
+            yield
+
+    @contextmanager
+    def _lock(self) -> Iterator[None]:
         """Serialize provisioning, refresh, approval and writes, including across processes."""
-        with (self.state / "publisher.lock").open("a") as lock:
+        path = self.state / "publisher.lock"
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags, 0o600), "a") as lock:
+            info = os.fstat(lock.fileno())
+            require(
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+            )
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Refused("Profile busy, check job status before retrying") from None
+            require(os.path.samestat(info, path.lstat()))
             yield
 
     def bearer(self) -> bytes:

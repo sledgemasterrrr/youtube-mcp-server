@@ -24,7 +24,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import Message, Receive, Scope, Send
 
-from youtube_mcp import auth, jobs
+from youtube_mcp import auth, jobs, maintenance
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.tools import editorial, fresh, research, sync
@@ -107,7 +107,10 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return jobs.status(p, request.job_id)
     if name == "channel_sync":
         return sync.bounded(p)
-    with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
+    with (
+        p.exclusive(identity_only=name == "verify_channel"),
+        httpx.Client(timeout=90, trust_env=False) as http,
+    ):
         api = YouTube(p, http)
         if isinstance(request, research.Research):
             return research.research(api, request)
@@ -255,7 +258,19 @@ async def stdio(p: Profile) -> None:
 
 def cli() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("http", "stdio", "health", "provision", "approve"))
+    parser.add_argument(
+        "command",
+        choices=(
+            "http",
+            "stdio",
+            "health",
+            "provision",
+            "approve",
+            "maintenance-begin",
+            "maintenance-status",
+            "maintenance-end",
+        ),
+    )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
         "--container", action="store_true", help="Bind inside an isolated Docker bridge"
@@ -268,6 +283,9 @@ def cli() -> None:
     )
     args = parser.parse_args()
     p = Profile.load()
+    if args.command.startswith("maintenance-"):
+        maintenance.operator(p, args.command)
+        return
     quota(p)
     jobs.purge(p)
     if args.command == "provision":
