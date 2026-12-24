@@ -42,6 +42,7 @@ class Profile:
     units: int = 3000
     uploads: int = 30
     searches: int = 30
+    fresh_channel: str = ""
 
     def __post_init__(self) -> None:
         require(re.fullmatch(CHANNEL, self.channel), "Invalid channel configuration")
@@ -69,6 +70,7 @@ class Profile:
             int(env.get("YT_UNITS", 3000)),
             int(env.get("YT_UPLOADS", 30)),
             int(env.get("YT_SEARCHES", 30)),
+            env.get("YT_FRESH_CHANNEL", ""),
         )
 
     @contextmanager
@@ -85,3 +87,7 @@ class Profile:
         value = secret(self.secrets / "mcp.token")
         require(re.fullmatch(r"[0-9a-f]{64}", value), "Invalid bearer configuration")
         return b"Bearer " + value.encode()
+
+    @property
+    def fresh_enabled(self) -> bool:
+        return self.mode == "stage" and self.channel == self.fresh_channel

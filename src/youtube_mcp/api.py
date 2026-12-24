@@ -2,6 +2,7 @@
 
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -75,7 +76,11 @@ class YouTube:
         resource: Json = items[0]
         return resource
 
-    def upload(self, video: Media, metadata: Json) -> Json:
+    def upload(
+        self, video: Media, metadata: Json, *, guard: Callable[[], None] | None = None
+    ) -> Json:
+        if guard:
+            guard()
         start = self.request(
             "POST",
             UPLOAD + "videos",
@@ -102,6 +107,8 @@ class YouTube:
         for block in video.blocks():
             if self.expiry < time.time() + 300:
                 self.verify()
+            if guard:
+                guard()
             end = offset + len(block)
             response = self.request(
                 "PUT",

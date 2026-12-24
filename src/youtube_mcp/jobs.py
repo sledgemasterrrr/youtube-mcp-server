@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from datetime import datetime
 
 from youtube_mcp.api import Json
 from youtube_mcp.config import Profile, Refused, require
@@ -70,7 +71,11 @@ def approve(p: Profile, job: str) -> None:
     with p.exclusive():
         state = status(p, job)
         action = state["plan"]["action"]
-        require(p.mode == "schedule" or (p.mode == "stage" and action == "stage"))
+        if action == "fresh":
+            require(p.fresh_enabled and state["state"] == "preview")
+            fresh_deadline(state["plan"]["publish_at"])
+        else:
+            require(p.mode == "schedule" or (p.mode == "stage" and action == "stage"))
         require(
             state["state"] in {"preview", "approved"}
             and (state["state"] == "approved" or state["expires_unix"] > time.time())
@@ -82,10 +87,19 @@ def approve(p: Profile, job: str) -> None:
             )
 
 
-def claim(p: Profile, job: str, key: str) -> None:
+def fresh_deadline(target: str) -> None:
+    require(
+        datetime.fromisoformat(target).timestamp() > time.time() + 3600,
+        "Need over one hour of lead",
+    )
+
+
+def claim(p: Profile, job: str, key: str, slot: str | None = None) -> None:
     try:
         with database(p) as db:
             db.execute("INSERT INTO attempts VALUES (?)", (key,))
+            if slot is not None:
+                db.execute("INSERT INTO attempts VALUES (?)", ("fresh-slot:" + slot,))
             result = db.execute(
                 """UPDATE jobs SET state='check_studio',expires=NULL
                         WHERE id=? AND state='approved' AND expires>?""",
