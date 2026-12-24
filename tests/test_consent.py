@@ -101,3 +101,117 @@ def test_relay_only_loopback(tmp_path, monkeypatch):
         assert b"200 OK" in browser.recv(100)
         worker.join(2)
         assert not worker.is_alive()
+
+
+@pytest.mark.parametrize(
+    "failure", ["none", "wrong_channel", "extra_scope", "missing_scope", "wrong_client"]
+)
+def test_isolated_candidate(tmp_path, profile, monkeypatch, failure, capsys):
+    from unittest.mock import MagicMock
+
+    for key, value in (
+        ("YT_MODE", "schedule"),
+        ("YT_ANALYTICS", "0"),
+        ("YT_MANAGEMENT_CONSENT", "force-ssl"),
+    ):
+        monkeypatch.setenv(key, value)
+    mock = MagicMock()
+    mock.socket.return_value.__enter__.return_value.accept.side_effect = OSError()
+    monkeypatch.setattr(consent, "socket", mock)
+    scopes = [auth.PREFIX + "youtube.force-ssl"]
+
+    def local(flow, **kwargs):
+        assert kwargs["host"] == "127.0.0.1" and kwargs["port"] == 8765
+        assert flow.autogenerate_code_verifier and not kwargs["open_browser"]
+        assert list(flow.oauth2session.scope) == scopes
+        granted = (
+            None
+            if failure == "missing_scope"
+            else scopes + (["other"] if failure == "extra_scope" else [])
+        )
+        return SimpleNamespace(
+            token=object(),
+            refresh_token="refresh-" + "fixture",
+            granted_scopes=granted,
+            scopes=scopes,
+        )
+
+    monkeypatch.setattr(InstalledAppFlow, "run_local_server", local)
+
+    def read(self, endpoint, **kw):
+        assert endpoint == "channels" and kw["mine"] == "true"
+        return {"items": [{"id": "other" if failure == "wrong_channel" else profile.channel}]}
+
+    monkeypatch.setattr(YouTube, "read", read)
+    for path in (
+        profile.state / "oauth.json",
+        profile.secrets / "mcp.token",
+        profile.state / "publisher.sqlite",
+    ):
+        path.write_bytes(b"unchanged")
+    root = tmp_path / "isolated"
+    root.mkdir(mode=0o700)
+    callback = tmp_path / "callback"
+
+    def attempt():
+        raw = (
+            RAW.replace(b"accounts.google.com", b"example.invalid")
+            if failure == "wrong_client"
+            else RAW
+        )
+        consent.candidate(root, profile.channel, raw, callback)
+
+    if failure == "none":
+        attempt()
+        target = replace(
+            profile,
+            state=root / "state",
+            secrets=root / "secrets",
+            media=root / "media",
+            analytics=False,
+        )
+        assert auth.load(target)["scopes"] == scopes
+        assert (target.state / "oauth.json").stat().st_mode & 0o777 == 0o600
+        assert not (target.secrets / "mcp.token").exists()
+        with pytest.raises(Refused):
+            auth.load(replace(target, mode="stage"))
+        with pytest.raises(Refused):
+            attempt()
+    else:
+        with pytest.raises(Refused):
+            attempt()
+        assert not (root / "state/oauth.json").exists()
+        assert not (root / "secrets/desktop.json").exists()
+    assert all(
+        p.read_bytes() == b"unchanged"
+        for d in (profile.state, profile.secrets)
+        for p in d.iterdir()
+    )
+    assert "fixture" not in str(capsys.readouterr())
+
+
+def test_management_guards(tmp_path, profile, monkeypatch):
+    root = tmp_path / "isolated"
+    root.mkdir(mode=0o700)
+    callback = tmp_path / "callback"
+    with pytest.raises(Refused):
+        consent.onboard(replace(profile, analytics=False), RAW, callback)
+    monkeypatch.delenv("YT_MANAGEMENT_CONSENT", raising=False)
+    for key, val in [
+        ("YT_MODE", "stage"),
+        ("YT_MANAGEMENT_CONSENT", "force-ssl"),
+        ("YT_ANALYTICS", "1"),
+        ("YT_MODE", "schedule"),
+    ]:
+        monkeypatch.setenv(key, val)
+        with pytest.raises(Refused):
+            consent.candidate(root, profile.channel, RAW, callback)
+    assert not list(root.iterdir())
+    monkeypatch.setenv("YT_ANALYTICS", "0")
+    alias = tmp_path / "alias"
+    alias.symlink_to(root)
+    (profile.state / "oauth.json").write_bytes(b"unchanged")
+    for bad in (alias, profile.state):
+        with pytest.raises(Refused):
+            consent.candidate(bad, profile.channel, RAW, callback)
+    assert not list(root.iterdir())
