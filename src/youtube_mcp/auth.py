@@ -76,6 +76,7 @@ def access(p: Profile, http: httpx.Client) -> tuple[str, float]:
     """Caller holds p.exclusive(). Never follow redirects or retry ambiguous requests."""
     record = load(p)
     if record.get("expires", 0) < time.time() + 300:
+        p.require_active()
         response = http.post(
             OAUTH_ENDPOINT,
             data={

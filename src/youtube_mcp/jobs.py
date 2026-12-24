@@ -34,6 +34,7 @@ def preview(p: Profile, kind: str, payload: Json) -> Json:
     job = hashlib.sha256(plan.encode()).hexdigest()
     purge(p)
     with database(p) as db:
+        p.require_active()
         require(
             db.execute("SELECT count(*) FROM jobs WHERE state='preview'").fetchone()[0] < 200,
             "Too many pending previews",
@@ -97,6 +98,7 @@ def fresh_deadline(target: str) -> None:
 def claim(p: Profile, job: str, key: str, slot: str | None = None) -> None:
     try:
         with database(p) as db:
+            p.require_active()
             db.execute("INSERT INTO attempts VALUES (?)", (key,))
             if slot is not None:
                 db.execute("INSERT INTO attempts VALUES (?)", ("fresh-slot:" + slot,))

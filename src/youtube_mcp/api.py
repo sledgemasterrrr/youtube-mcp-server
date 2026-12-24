@@ -32,6 +32,8 @@ class YouTube:
         self.expiry: float = 0
 
     def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        if method != "GET":
+            self.profile.require_active()
         headers = kwargs.pop("headers", {})
         headers["Authorization"] = "Bearer " + self.token
         return self.http.request(method, url, headers=headers, follow_redirects=False, **kwargs)
