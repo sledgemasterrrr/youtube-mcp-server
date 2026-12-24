@@ -356,7 +356,18 @@ async def stdio(p: Profile) -> None:
 
 def cli() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("http", "stdio", "health", "provision", "approve"))
+    parser.add_argument(
+        "command",
+        choices=(
+            "http",
+            "stdio",
+            "health",
+            "provision",
+            "approve",
+            "native-preview",
+            "native-schedule",
+        ),
+    )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
         "--container", action="store_true", help="Bind inside an isolated Docker bridge"
@@ -368,6 +379,11 @@ def cli() -> None:
         help="Allow the broad youtube.force-ssl grant during desktop consent",
     )
     args = parser.parse_args()
+    if args.command in ("native-preview", "native-schedule"):
+        from youtube_mcp.tools import adopt_schedule
+
+        adopt_schedule.run(args.command == "native-schedule")
+        return
     p = Profile.load()
     quota(p)
     jobs.purge(p)

@@ -1,20 +1,25 @@
-"""Local management bridge. Only in-memory qualification until conditional writes are proven."""
+"""Attended one-shot native scheduling. No stage credentials or remote write endpoint."""
 
-import hashlib
+import json
+import os
 import re
+import stat
+import sys
 import time
 from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 
+from youtube_mcp import auth, standing
 from youtube_mcp import qualify_private as q
-from youtube_mcp.api import DATA, Json, YouTube
-from youtube_mcp.config import Profile, require
+from youtube_mcp.api import DATA, Json
+from youtube_mcp.config import VIDEO, Profile, require
 from youtube_mcp.jobs import canonical
 from youtube_mcp.management import candidate_only
+from youtube_mcp.media import opened
 from youtube_mcp.qualification import _check_files, _ledger
-from youtube_mcp.tools.adoption import review
 from youtube_mcp.tools.publishing import Upload
 from youtube_mcp.tools.queue_review import check_etag, preserved
 from youtube_mcp.utils.quota import quota
@@ -42,57 +47,118 @@ def owned(p: Profile, http: httpx.Client, video: str) -> Json:
     return row
 
 
-def schedule(
-    stage: YouTube,
-    p: Profile,
-    video: str,
-    target: str,
-    spec: Upload,
-    *,
-    transport: httpx.MockTransport,
-    enabled: bool = False,
-) -> str:
-    require(enabled is True and type(transport) is httpx.MockTransport)
-    candidate_only(p, stage.profile.channel)
-    require(p.state != stage.profile.state and p.secrets != stage.profile.secrets)
+def protected(name: str) -> Json:
+    path = Path("/native") / name
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1)
+        require(st.st_mode & 0o777 == 0o444 and os.fstatvfs(stream.fileno()).f_flag & os.ST_RDONLY)
+        require(0 < st.st_size <= 65536)
+        result: Json = json.loads(stream.read(65537))
+        return result
+
+
+def confirm(plan: Json, digest: str) -> None:
+    require(sys.stdin.isatty() and sys.stdout.isatty() and os.ttyname(0) == os.ttyname(1))
+    print("PUBLIC RELEASE AT THE EXACT UTC TIME BELOW. Review current and proposed metadata.")
+    print(canonical(plan), digest)
+    require(input("Enter video ID: ") == plan["body"]["id"])
+    require(
+        input("Type SCHEDULE EXISTING followed by a space and the decision digest: ")
+        == "SCHEDULE EXISTING " + digest
+    )
+
+
+def reservation(pin: Json, decision: str) -> Json:
+    envelope = protected("reservation.json")
+    claim = envelope["claim"]
+    require(set(claim) == {"id", "decision", "checked", "state"})
+    require(claim["state"] == "native_exclusive_clear_v1" and claim["decision"] == decision)
+    require(re.fullmatch("[a-f0-9]{64}", claim["id"]))
+    require(
+        type(claim["checked"]) is int and claim["checked"] <= time.time() < claim["checked"] + 30
+    )
+    standing.verify(
+        bytes.fromhex(pin["queue_key"]),
+        "native-reservation",
+        claim,
+        bytes.fromhex(envelope["signature"]),
+    )
+    return dict(claim)
+
+
+def run(apply: bool) -> None:
+    require(os.geteuid() == os.getegid() == 10001)
+    root = Path("/candidate")
+    p = Profile(
+        os.environ["YT_CHANNEL_ID"], root / "state", root / "media", root / "secrets", "schedule"
+    )
+    try:
+        print(schedule(p, apply=apply))
+    except (Exception, KeyboardInterrupt):
+        sys.exit(
+            "Native operation blocked or uncertain. Check the ledger and owned status. Do not retry."
+        )
+
+
+def schedule(p: Profile, *, apply: bool, transport: httpx.MockTransport | None = None) -> str:
+    require(os.getenv("YT_NATIVE_MANAGEMENT_CHANNEL") == p.channel)
+    require(transport is None or type(transport) is httpx.MockTransport)
+    require(p.state == Path("/candidate/state") or transport is not None)
+    pin = protected("owner.json")
+    candidate_only(p, pin["channel"])
+    require(
+        pin["purpose"] == "native-production-v1"
+        and pin["never_public"] is True
+        and pin["unscheduled"] is True
+    )
+    require(type(pin["issued"]) is int and pin["issued"] <= time.time() < pin["issued"] + 900)
+    video, target = pin["video"], pin["target"]
+    require(
+        re.fullmatch(VIDEO, video)
+        and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", target)
+    )
+    require(datetime.fromisoformat(target).timestamp() > time.time() + 3600)
+    spec = Upload.model_validate(pin["metadata"], strict=True)
+    require(
+        spec.thumbnail is None
+        and not re.search(r"\b(test|fixture|sample|dummy|smoke)\b", spec.title, re.I)
+    )
+    require({x.name for x in p.secrets.iterdir()} == {"desktop.json"})
+    require(
+        {x.name for x in p.state.iterdir()}
+        == {"publisher.sqlite", "publisher.lock", "management-grant.json"}
+    )
     _check_files(p)
     with (
-        stage.profile.exclusive(),
         p.exclusive(),
         httpx.Client(
             transport=transport, trust_env=False, follow_redirects=False, timeout=10
         ) as http,
     ):
-        plan = review(stage, video, target, enabled=True)
-        require(
-            spec.thumbnail is None
-            and not re.search(r"\b(test|dummy|fixture|sample|smoke)\b", spec.title, re.I)
-        )
-        proof = q._attestation()
-        require(
-            proof["purpose"] == "adopt-production-schedule-v1"
-            and proof["channel"] == p.channel
-            and proof["video"] == video
-        )
-        require(
-            type(proof["issued"]) is int and proof["issued"] <= time.time() < proof["issued"] + 120
-        )
+        with opened(p.media, spec.file) as media:
+            require(media.digest == pin["sha256"])
+            size = media.size
         with closing(_ledger(p)) as db, db:
             db.execute(
-                """CREATE TABLE IF NOT EXISTS native_schedule(video TEXT PRIMARY KEY,media TEXT UNIQUE,slot TEXT UNIQUE,decision TEXT UNIQUE,state TEXT)"""
+                "CREATE TABLE IF NOT EXISTS native_schedule(video TEXT PRIMARY KEY,media TEXT UNIQUE,slot TEXT UNIQUE,decision TEXT UNIQUE,state TEXT)"
             )
             require(
                 not db.execute(
                     "SELECT 1 FROM native_schedule WHERE video=? OR media=? OR slot=?",
-                    (video, plan["sha256"], target),
+                    (video, pin["sha256"], target),
                 ).fetchone()
             )
-        q._authorize(p, proof, http)
+        q._authorize(p, pin, http)
+        checked = int(time.time())
         before = owned(p, http, video)
+        require(before["fileDetails"]["fileSize"] == str(size))
         require(
-            before["etag"] == plan["etag"]
-            and preserved(before, p.channel, video) == plan["snapshot"]
+            not re.search(
+                r"\b(test|fixture|sample|dummy|smoke)\b", before["snippet"]["title"], re.I
+            )
         )
+        require("defaultAudioLanguage" not in before["snippet"])
         status = before["status"]
         require(status["privacyStatus"] == "private" and "publishAt" not in status)
         require(
@@ -109,29 +175,59 @@ def schedule(
         change = {k: status[k] for k in (*q.FIELDS, "containsSyntheticMedia")}
         change["publishAt"] = target
         body = dict(id=video, snippet=snippet, status=change)
-        decision = hashlib.sha256(
-            canonical(
-                dict(
-                    channel=p.channel,
-                    media=plan["sha256"],
-                    snapshot=plan["snapshot"],
-                    etag=plan["etag"],
-                    body=body,
+        plan = dict(
+            channel=p.channel,
+            media=pin["sha256"],
+            snapshot=preserved(before, p.channel, video),
+            etag=before["etag"],
+            body=body,
+            current=before["snippet"],
+            purpose="native-schedule-v1",
+        )
+        decision = standing.digest(plan)
+        if not apply:
+            if os.getenv("YT_NATIVE_CAPABILITY_EXPORT") == p.channel:
+                out = Path("/handoff")
+                info = out.lstat()
+                require(
+                    stat.S_ISDIR(info.st_mode)
+                    and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077
                 )
-            ).encode()
-        ).hexdigest()
-        require(proof["decision"] == decision)
+                require(checked <= time.time() < checked + 30)
+                auth.save(
+                    out / "native-capability.json",
+                    dict(
+                        channel=p.channel,
+                        checked=checked,
+                        scopes=auth.scopes(p),
+                        purpose="verified-management-readback-v1",
+                    ),
+                )
+            print(canonical(plan), decision)
+            return "preview"
+        require(
+            os.getenv("YT_NATIVE_EXECUTE") == "one-existing-release"
+            and pin["conditional_qualified"] is True
+        )
+        confirm(plan, decision)
+        approved = time.time()
+        claim = reservation(pin, decision)
         require(canonical(owned(p, http, video)) == canonical(before))
         quota(p, "videos.update")
         with closing(_ledger(p)) as db, db:
             db.execute(
-                "INSERT INTO native_schedule VALUES(?,?,?,?,'held')",
-                (video, plan["sha256"], target, decision),
+                "CREATE TABLE IF NOT EXISTS native_receipts(claim TEXT PRIMARY KEY,decision TEXT UNIQUE,approved REAL,etag TEXT)"
             )
-        require(
-            q._attestation() == proof
-            and proof["issued"] <= time.time() < min(plan["expires"], proof["issued"] + 120)
-        )
+            db.execute(
+                "INSERT INTO native_receipts VALUES(?,?,?,NULL)", (claim["id"], decision, approved)
+            )
+            db.execute(
+                "INSERT INTO native_schedule VALUES(?,?,?,?,'held')",
+                (video, pin["sha256"], target, decision),
+            )
+        require(protected("owner.json") == pin and reservation(pin, decision) == claim)
+        require(approved <= time.time() < min(approved + 120, pin["issued"] + 900))
         require(datetime.fromisoformat(target).timestamp() > time.time() + 3600)
         response = http.put(
             DATA + "videos",
@@ -147,7 +243,11 @@ def schedule(
             require(result["id"] == video and result["snippet"]["channelId"] == p.channel)
             require(canonical(result["status"]) == canonical({**status, "publishAt": target}))
             require(all(result["snippet"].get(k) == v for k, v in snippet.items()))
+        require(result["etag"] == echo["etag"])
         with closing(_ledger(p)) as db, db:
+            db.execute(
+                "UPDATE native_receipts SET etag=? WHERE decision=?", (echo["etag"], decision)
+            )
             require(
                 db.execute(
                     "UPDATE native_schedule SET state='verified' WHERE decision=? AND state='held'",
@@ -155,4 +255,4 @@ def schedule(
                 ).rowcount
                 == 1
             )
-        return "verified_synthetic"
+        return "verified_synthetic" if transport is not None else "scheduled_verified"
