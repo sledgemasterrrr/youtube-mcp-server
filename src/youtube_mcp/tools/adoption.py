@@ -1,13 +1,18 @@
-"""Unregistered review of a native draft. Never creates an upload or a claim."""
+"""Read-only review of a native draft. Never creates an upload or a claim."""
 
 import json
+import os
 import re
 import time
 from datetime import datetime
 
+from pydantic import Field
+
 from youtube_mcp.api import Json, YouTube
-from youtube_mcp.config import VIDEO, require, secret
+from youtube_mcp.auth import PREFIX
+from youtube_mcp.config import VIDEO, Profile, require, secret
 from youtube_mcp.media import opened
+from youtube_mcp.tools.publishing import Input
 from youtube_mcp.tools.queue_review import check_etag, preserved
 
 
@@ -76,3 +81,53 @@ def review(api: YouTube, video: str, target: str, *, enabled: bool = False) -> J
         expires=checked + 30,
         executable=False,
     )
+
+
+class Prepare(Input):
+    channel: str
+    video: str = Field(pattern=f"^{VIDEO}$")
+    target: str = Field(max_length=20)
+
+
+def enabled(p: Profile) -> bool:
+    return p.mode == "stage" and os.environ.get("YT_NATIVE_REVIEW_CHANNEL") == p.channel
+
+
+def capability(p: Profile) -> int:
+    # Only a protected non-secret sidecar receipt. Never mount the management grant.
+    try:
+        raw = secret(p.secrets / "native-capability.json")
+        receipt = json.loads(raw)
+        checked = receipt["checked"]
+        if (
+            type(checked) is int
+            and checked <= time.time() < checked + 30
+            and receipt
+            == dict(
+                channel=p.channel,
+                checked=checked,
+                scopes=[PREFIX + "youtube.force-ssl"],
+                purpose="verified-management-readback-v1",
+            )
+        ):
+            return checked + 30
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 0
+
+
+def prepare(api: YouTube, request: Prepare) -> Json:
+    p = api.profile
+    require(enabled(p) and request.channel == p.channel)
+    expiry = capability(p)
+    if not expiry:
+        return dict(channel=p.channel, state="blocked", management="unverified", executable=False)
+    result = review(api, request.video, request.target, enabled=True)
+    require(capability(p) == expiry and time.time() < min(expiry, result["expires"]))
+    return {
+        **result,
+        "expires": min(expiry, result["expires"]),
+        "management": "attested",
+        "privacy": "private",
+        "processing": "processed",
+    }
