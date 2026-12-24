@@ -25,7 +25,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
-from youtube_mcp import auth, jobs, standing
+from youtube_mcp import auth, jobs, native_broker, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.tools import adoption, editorial, fresh, intake, research, sync
@@ -36,6 +36,14 @@ ToolMap = dict[str, tuple[type[pub.Input], str]]
 
 
 def catalog(p: Profile) -> ToolMap:
+    if isinstance(p, native_broker.Broker):
+        require(native_broker.enabled(p))
+        return {
+            "native_schedule": (
+                native_broker.Request,
+                "Review, submit or check one pinned native release. Requires independent owner and queue proofs.",
+            )
+        }
     entries: ToolMap = {
         "seo_package": (
             editorial.Brief,
@@ -116,6 +124,10 @@ def catalog(p: Profile) -> ToolMap:
 def dispatch(p: Profile, name: str, args: Json) -> Json:
     require(name in catalog(p), "Unknown tool")
     request = catalog(p)[name][0].model_validate(args)
+    if isinstance(p, native_broker.Broker):
+        if not isinstance(request, native_broker.Request):
+            raise Refused("Broker operation required")
+        return native_broker.dispatch(p, request)
     if isinstance(request, editorial.Brief):
         return editorial.package(request)
     if name == "profile_status":
@@ -179,6 +191,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                     not in {
                         "preview_upload",
                         "preview_schedule",
+                        "native_schedule",
                         "execute_approved",
                         "preview_fresh",
                         "media_begin",
@@ -189,7 +202,13 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "stop_standing",
                     },
                     destructiveHint=name
-                    in {"execute_approved", "execute_fresh", "execute_standing", "stop_standing"},
+                    in {
+                        "native_schedule",
+                        "execute_approved",
+                        "execute_fresh",
+                        "execute_standing",
+                        "stop_standing",
+                    },
                     openWorldHint=True,
                 ),
             )
@@ -364,6 +383,8 @@ def cli() -> None:
             "health",
             "provision",
             "approve",
+            "native-broker",
+            "native-health",
             "native-preview",
             "native-schedule",
         ),
@@ -384,9 +405,11 @@ def cli() -> None:
 
         adopt_schedule.run(args.command == "native-schedule")
         return
-    p = Profile.load()
-    quota(p)
-    jobs.purge(p)
+    broker = args.command in ("native-broker", "native-health")
+    p = native_broker.load() if broker else Profile.load()
+    if not broker:
+        quota(p)
+        jobs.purge(p)
     if args.command == "provision":
         if p.mode == "schedule" and not args.allow_scheduling_scope:
             parser.error(
@@ -395,9 +418,9 @@ def cli() -> None:
             )
         auth.provision(p)
         return
-    if p.mode != "offline":
+    if not broker and p.mode != "offline":
         auth.load(p)
-    if args.command == "health":
+    if args.command in ("health", "native-health"):
         response = httpx.get(
             f"http://127.0.0.1:{args.port}/health",
             headers={"Authorization": p.bearer().decode()},

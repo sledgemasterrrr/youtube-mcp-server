@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from youtube_mcp import auth, standing
+from youtube_mcp import auth, native_broker, standing
 from youtube_mcp import qualify_private as q
 from youtube_mcp.api import DATA, Json
 from youtube_mcp.config import VIDEO, Profile, require
@@ -69,8 +69,9 @@ def confirm(plan: Json, digest: str) -> None:
     )
 
 
-def reservation(pin: Json, decision: str) -> Json:
-    envelope = protected("reservation.json")
+def reservation(pin: Json, decision: str, envelope: Json | None = None) -> Json:
+    if envelope is None:
+        envelope = protected("reservation.json")
     claim = envelope["claim"]
     require(set(claim) == {"id", "decision", "checked", "state"})
     require(claim["state"] == "native_exclusive_clear_v1" and claim["decision"] == decision)
@@ -101,11 +102,35 @@ def run(apply: bool) -> None:
         )
 
 
-def schedule(p: Profile, *, apply: bool, transport: httpx.MockTransport | None = None) -> str:
+def schedule(
+    p: Profile,
+    *,
+    apply: bool,
+    transport: httpx.MockTransport | None = None,
+    broker: native_broker.Request | None = None,
+) -> str | Json:
     require(os.getenv("YT_NATIVE_MANAGEMENT_CHANNEL") == p.channel)
     require(transport is None or type(transport) is httpx.MockTransport)
     require(p.state == Path("/candidate/state") or transport is not None)
     pin = protected("owner.json")
+    require(isinstance(p, native_broker.Broker) == (broker is not None))
+    if broker is not None:
+        require(broker.channel == p.channel and broker.video == pin["video"])
+        config = native_broker.enrollment(p)
+        require(
+            config["client_sha256"] == pin["client_sha256"]
+            and config["queue_key"] == pin["queue_key"]
+        )
+        if apply:
+            require(broker.decision is not None)
+            native_broker.authorize(p, broker, pin, broker.decision or "")
+        else:
+            require(
+                broker.action == "preview"
+                and broker.decision is None
+                and broker.owner is None
+                and broker.reservation is None
+            )
     candidate_only(p, pin["channel"])
     require(
         pin["purpose"] == "native-production-v1"
@@ -186,6 +211,14 @@ def schedule(p: Profile, *, apply: bool, transport: httpx.MockTransport | None =
         )
         decision = standing.digest(plan)
         if not apply:
+            if broker is not None:
+                require(time.time() < checked + 30)
+                return {
+                    **plan,
+                    "prior": status,
+                    "decision": decision,
+                    "expires": min(checked + 30, pin["issued"] + 900),
+                }
             if os.getenv("YT_NATIVE_CAPABILITY_EXPORT") == p.channel:
                 out = Path("/handoff")
                 info = out.lstat()
@@ -210,15 +243,26 @@ def schedule(p: Profile, *, apply: bool, transport: httpx.MockTransport | None =
             os.getenv("YT_NATIVE_EXECUTE") == "one-existing-release"
             and pin["conditional_qualified"] is True
         )
-        confirm(plan, decision)
+        if broker is None:
+            confirm(plan, decision)
+            claim = reservation(pin, decision)
+        else:
+            claim = native_broker.authorize(p, broker, pin, decision)
         approved = time.time()
-        claim = reservation(pin, decision)
         require(canonical(owned(p, http, video)) == canonical(before))
         quota(p, "videos.update")
         with closing(_ledger(p)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS native_receipts(claim TEXT PRIMARY KEY,decision TEXT UNIQUE,approved REAL,etag TEXT)"
             )
+            if broker is not None:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS native_owner_decisions(decision TEXT PRIMARY KEY, evidence TEXT UNIQUE)"
+                )
+                db.execute(
+                    "INSERT INTO native_owner_decisions VALUES(?,?)",
+                    (decision, standing.digest(broker.model_dump())),
+                )
             db.execute(
                 "INSERT INTO native_receipts VALUES(?,?,?,NULL)", (claim["id"], decision, approved)
             )
@@ -226,7 +270,14 @@ def schedule(p: Profile, *, apply: bool, transport: httpx.MockTransport | None =
                 "INSERT INTO native_schedule VALUES(?,?,?,?,'held')",
                 (video, pin["sha256"], target, decision),
             )
-        require(protected("owner.json") == pin and reservation(pin, decision) == claim)
+        require(protected("owner.json") == pin)
+        if broker is None:
+            require(reservation(pin, decision) == claim)
+        else:
+            require(
+                native_broker.enrollment(p) == config
+                and native_broker.authorize(p, broker, pin, decision) == claim
+            )
         require(approved <= time.time() < min(approved + 120, pin["issued"] + 900))
         require(datetime.fromisoformat(target).timestamp() > time.time() + 3600)
         response = http.put(
@@ -254,5 +305,15 @@ def schedule(p: Profile, *, apply: bool, transport: httpx.MockTransport | None =
                     (decision,),
                 ).rowcount
                 == 1
+            )
+        if broker is not None:
+            return dict(
+                channel=p.channel,
+                video=video,
+                media=pin["sha256"],
+                target=target,
+                decision=decision,
+                state="verified",
+                etag=echo["etag"],
             )
         return "verified_synthetic" if transport is not None else "scheduled_verified"

@@ -37,6 +37,17 @@ from youtube_mcp.tools import adopt_schedule as a
         "grant",
         "held",
         "tty",
+        "broker",
+        "broker_old",
+        "broker_wrong",
+        "broker_tamper",
+        "broker_queue",
+        "broker_off",
+        "broker_lost",
+        "broker_stop",
+        "broker_missing",
+        "broker_same",
+        "broker_revoke",
     ],
 )
 def test_once(profile, monkeypatch, tmp_path, fault):
@@ -155,7 +166,7 @@ def test_once(profile, monkeypatch, tmp_path, fault):
             and json.loads(req.content) == body
         )
         writes.append(1)
-        if fault == "lost":
+        if fault in ("lost", "broker_lost"):
             raise httpx.ReadTimeout("fixture")
         if fault == "stale":
             return httpx.Response(412)
@@ -163,6 +174,101 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         item["snippet"].update(body["snippet"])
         item["status"].update(body["status"])
         return httpx.Response(200, json={**item, "id": "wrong" if fault == "echo" else video})
+
+    if fault.startswith("broker"):
+        from youtube_mcp import native_broker as nb
+        from youtube_mcp import server
+
+        b = nb.Broker(p.channel, p.state, p.media, p.secrets, "schedule")
+        assert "native_schedule" not in server.catalog(p)
+        if fault == "broker_off":
+            with pytest.raises(Refused):
+                server.catalog(b)
+            return
+        monkeypatch.setenv("YT_NATIVE_BROKER_CHANNEL", p.channel)
+        assert list(server.catalog(b)) == ["native_schedule"]
+        owner = Ed25519PrivateKey.generate()
+        records["enrollment.json"] = dict(
+            channel=p.channel,
+            enabled=True,
+            since=1899999900,
+            queue_key=proof["queue_key"],
+            owner_key=owner.public_key().public_bytes_raw().hex(),
+            client_sha256=proof["client_sha256"],
+            conditional_qualified=True,
+        )
+        original = a.schedule
+
+        def simulated(*args, **kwargs):
+            return original(*args, **kwargs, transport=httpx.MockTransport(send))
+
+        monkeypatch.setattr(a, "schedule", simulated)
+        monkeypatch.setattr(a, "confirm", lambda *_: pytest.fail("Unexpected terminal path"))
+
+        def call(action, **kwargs):
+            return server.dispatch(
+                b, "native_schedule", dict(channel=p.channel, video=video, action=action, **kwargs)
+            )
+
+        preview = call("preview")
+        decision = preview["decision"]
+        assert preview["body"] == body and not writes
+
+        def sign(role, sk, claim):
+            message = (
+                b"publisher/standing/v1/" + role.encode() + b"\0" + a.canonical(claim).encode()
+            )
+            return dict(claim=claim, signature=sk.sign(message).hex())
+
+        approval = sign(
+            "native-owner",
+            key if fault == "broker_wrong" else owner,
+            dict(
+                purpose="approve-native-public-v1",
+                channel=p.channel,
+                decision=decision,
+                issued=1899999800 if fault == "broker_old" else 1900000000,
+                nonce="c" * 64,
+            ),
+        )
+        res = sign(
+            "native-reservation",
+            owner if fault == "broker_queue" else key,
+            dict(
+                state="native_exclusive_clear_v1",
+                decision=decision,
+                id=decision,
+                checked=1900000000,
+            ),
+        )
+        if fault == "broker_tamper":
+            item["etag"] = "tampered"
+        if fault == "broker_stop":
+            records["enrollment.json"]["enabled"] = False
+        if fault == "broker_same":
+            records["enrollment.json"]["owner_key"] = proof["queue_key"]
+        if fault == "broker_revoke":
+            records["enrollment.json"]["conditional_qualified"] = False
+
+        def submit():
+            return call(
+                "submit",
+                decision=decision,
+                owner=None if fault == "broker_missing" else approval,
+                reservation=res,
+            )
+
+        if fault == "broker":
+            receipt = submit()
+            assert receipt["state"] == "verified" and receipt == call("receipt", decision=decision)
+        else:
+            with pytest.raises((Refused, InvalidSignature, httpx.ReadTimeout)):
+                submit()
+        if writes:
+            with pytest.raises(Refused):
+                submit()
+        assert len(writes) == int(fault in ("broker", "broker_lost"))
+        return
 
     def execute():
         return a.schedule(p, transport=httpx.MockTransport(send), apply=fault != "preview")
@@ -193,3 +299,38 @@ def test_noninteractive_refused(monkeypatch):
     monkeypatch.setattr(a, "sys", SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: False)))
     with pytest.raises(Refused):
         a.confirm({}, "x")
+
+
+def test_broker_transport_isolated(profile, monkeypatch):
+    import secrets
+
+    from starlette.testclient import TestClient
+
+    from youtube_mcp import native_broker as nb
+    from youtube_mcp import server
+
+    p = nb.Broker(profile.channel, profile.state, profile.media, profile.secrets, "schedule")
+    token = "Bearer " + secrets.token_hex(32)
+    monkeypatch.setattr(nb.Broker, "bearer", lambda self: token.encode())
+    for key in ("YT_NATIVE_BROKER_CHANNEL", "YT_NATIVE_MANAGEMENT_CHANNEL"):
+        monkeypatch.setenv(key, p.channel)
+    with TestClient(server.PrivateHTTP(p, 8000), base_url="http://localhost:8000") as client:
+        assert client.post("/mcp").status_code == 401
+        client.headers.update(
+            {"Authorization": token, "Accept": "application/json, text/event-stream"}
+        )
+        listing = client.post("/mcp", json=dict(jsonrpc="2.0", id=1, method="tools/list")).json()
+        assert [t["name"] for t in listing["result"]["tools"]] == ["native_schedule"]
+        assert listing["result"]["tools"][0]["annotations"]["destructiveHint"]
+        assert client.post("/private/media-block").status_code == 404
+        for name in ("execute_fresh", "execute_approved", "native_schedule"):
+            r = client.post(
+                "/mcp",
+                json=dict(
+                    jsonrpc="2.0",
+                    id=2,
+                    method="tools/call",
+                    params=dict(name=name, arguments={"key": token}),
+                ),
+            )
+            assert r.json()["result"]["isError"] and token not in r.text
