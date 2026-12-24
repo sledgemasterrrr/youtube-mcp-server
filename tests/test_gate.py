@@ -194,3 +194,22 @@ def test_settled_ledger_and_profile_isolation(profile):
     maintenance.end(p, marker)
     with database(p) as db:
         assert db.execute("SELECT fingerprint FROM attempts").fetchall()[0][0] == "upload:" + sha
+
+
+def test_held_health_requires_bearer(profile):
+    import secrets
+
+    from starlette.testclient import TestClient
+
+    jobs.purge(profile)
+    marker = maintenance.begin(profile)
+    token = secrets.token_hex(32)
+    path = profile.secrets / "mcp.token"
+    path.write_text(token)
+    path.chmod(0o600)
+    with TestClient(server.PrivateHTTP(profile, 8000), base_url="http://localhost:8000") as client:
+        assert client.get("/health").status_code == 401
+        assert (
+            client.get("/health", headers={"Authorization": "Bearer " + token}).status_code == 204
+        )
+    assert profile.hold() == marker
