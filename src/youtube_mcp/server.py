@@ -27,7 +27,7 @@ from starlette.types import Message, Receive, Scope, Send
 from youtube_mcp import auth, jobs
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
-from youtube_mcp.tools import editorial, fresh, research, sync
+from youtube_mcp.tools import editorial, fresh, intake, research, sync
 from youtube_mcp.tools import publishing as pub
 from youtube_mcp.utils.quota import quota
 
@@ -80,6 +80,10 @@ def catalog(p: Profile) -> ToolMap:
                 ),
             }
         )
+    if intake.enabled(p):
+        entries["media_begin"] = (intake.Begin, "Reserve bounded private staging space.")
+        entries["media_chunk"] = (intake.Chunk, "Append one verified staging block.")
+        entries["media_finish"] = (intake.Finish, "Seal verified staging bytes. No publishing.")
     if p.fresh_enabled:
         entries["preview_fresh"] = (
             fresh.Proposal,
@@ -107,6 +111,9 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return jobs.status(p, request.job_id)
     if name == "channel_sync":
         return sync.bounded(p)
+    if isinstance(request, intake.Begin):
+        with p.exclusive():
+            return intake.handle(p, request)
     with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
         api = YouTube(p, http)
         if isinstance(request, research.Research):
@@ -155,6 +162,9 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "preview_schedule",
                         "execute_approved",
                         "preview_fresh",
+                        "media_begin",
+                        "media_chunk",
+                        "media_finish",
                         "execute_fresh",
                     },
                     destructiveHint=name in {"execute_approved", "execute_fresh"},
