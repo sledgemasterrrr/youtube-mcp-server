@@ -103,7 +103,12 @@ def execute(api: YouTube, request: Execute) -> Json:
         require(uploaded["snippet"]["channelId"] == p.channel)
         verify_status(uploaded["status"], spec, target)
         require(uploaded["status"]["containsSyntheticMedia"] is spec.synthetic_media)
-        live = api.owned(video_id)["status"]
+        owned = api.owned(video_id)
+        # Absent fields (even empty tags) are unverifiable. Preserve exact order and text.
+        actual = owned["snippet"]
+        require(isinstance(actual, dict))
+        require(all(actual.get(k) == value for k, value in spec.metadata()["snippet"].items()))
+        live = owned["status"]
         verify_status(live, spec, target)
         require(live["uploadStatus"] in {"uploaded", "processed"})
         guard()

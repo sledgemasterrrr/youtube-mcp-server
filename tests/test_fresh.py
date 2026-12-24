@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
-from youtube_mcp import jobs, server
+from youtube_mcp import jobs, media, server
 from youtube_mcp.api import YouTube
 from youtube_mcp.auth import scopes
 from youtube_mcp.config import Refused
@@ -31,7 +31,11 @@ def case(profile, monkeypatch, letter="a", failure=""):
     sha = hashlib.sha256(DATA).hexdigest()
     file = f"release-{sha}.mp4"
     (p.media / file).write_bytes(DATA)
-    target = datetime.fromtimestamp(clock[0] + 7200, UTC).isoformat().replace("+00:00", "Z")
+    target = (
+        datetime.fromtimestamp(clock[0] + (3700 if failure == "chunk_lead" else 7200), UTC)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
     args = dict(
         channel=channel,
         sha256=sha,
@@ -41,6 +45,8 @@ def case(profile, monkeypatch, letter="a", failure=""):
             file=file,
             title="Northern ice",
             category_id="28",
+            description="Across the ice",
+            tags=["snow", "ice"],
             made_for_kids=False,
             synthetic_media=True,
         ),
@@ -81,6 +87,10 @@ def case(profile, monkeypatch, letter="a", failure=""):
         )
         item = dict(id="abcdefghijk", snippet=dict(channelId=channel), status=status)
         if req.method == "PUT":
+            if failure in ("chunk_expiry", "chunk_lead"):
+                assert req.content == DATA[:16]
+                clock[0] += 900 if failure == "chunk_expiry" else 120
+                return httpx.Response(308, headers={"range": "bytes=0-15"})
             assert req.content == DATA
             if failure == "lost":
                 raise httpx.ReadTimeout("lost")
@@ -93,6 +103,18 @@ def case(profile, monkeypatch, letter="a", failure=""):
             if failure != "disclosure":
                 status["containsSyntheticMedia"] = True
             return httpx.Response(201, json=item)
+        snippet = item["snippet"]
+        snippet.update(
+            title="Northern ice",
+            description="Across the ice",
+            categoryId="28",
+            tags=["snow", "ice"],
+        )
+        if failure.startswith("missing:"):
+            snippet.pop(failure.split(":")[1])
+        if failure.startswith("changed:"):
+            key = failure.split(":")[1]
+            snippet[key] = ["ice", "snow"] if key == "tags" else "edited"
         if failure == "time":
             status["publishAt"] = "2020-01-01T00:00:00Z"
         if failure == "processed":
@@ -179,3 +201,73 @@ def test_boundaries(profile, monkeypatch, failure):
     with pytest.raises(Refused):
         fresh.execute(api, r)
     assert "POST" not in calls
+
+
+@pytest.mark.parametrize("kind", ["changed", "missing"])
+@pytest.mark.parametrize("field", ["title", "description", "categoryId", "tags"])
+def test_owned_metadata(profile, monkeypatch, kind, field):
+    p, api, r, _, calls, _ = case(profile, monkeypatch, failure=f"{kind}:{field}")
+    jobs.approve(p, r.job_id)
+    with pytest.raises(Refused):
+        fresh.execute(api, r)
+    assert fresh.execute(api, r)["state"] == "check_studio"
+    assert calls.count("PUT") == 1
+
+
+@pytest.mark.parametrize("failure", ["chunk_expiry", "chunk_lead"])
+def test_between_chunks(profile, monkeypatch, failure):
+    monkeypatch.setattr(media, "CHUNK", 16)
+    p, api, r, _, calls, _ = case(profile, monkeypatch, failure=failure)
+    jobs.approve(p, r.job_id)
+    with pytest.raises(Refused):
+        fresh.execute(api, r)
+    assert fresh.execute(api, r)["state"] == "check_studio"
+    assert calls.count("PUT") == 1
+
+
+def test_slot_after_timeout(profile, monkeypatch):
+    p, api, r, args, calls, _ = case(profile, monkeypatch, failure="lost")
+    jobs.approve(p, r.job_id)
+    with pytest.raises(httpx.ReadTimeout):
+        fresh.execute(api, r)
+    data = DATA + b"other"
+    args["sha256"] = hashlib.sha256(data).hexdigest()
+    args["upload"]["file"] = "release-" + args["sha256"] + ".mp4"
+    (p.media / args["upload"]["file"]).write_bytes(data)
+    second = server.dispatch(p, "preview_fresh", args)["job_id"]
+    jobs.approve(p, second)
+    with pytest.raises(Refused):
+        fresh.execute(api, r.model_copy(update={"job_id": second}))
+    assert calls.count("POST") == 1
+
+
+@pytest.mark.parametrize("stage_first", [True, False])
+def test_shared_media_fence(profile, monkeypatch, stage_first):
+    p, api, r, args, calls, _ = case(profile, monkeypatch)
+    stage = server.dispatch(p, "preview_upload", args["upload"])["job_id"]
+    jobs.approve(p, stage)
+    jobs.approve(p, r.job_id)
+    if stage_first:
+        jobs.claim(p, stage, "upload:" + args["sha256"])
+        with pytest.raises(Refused):
+            fresh.execute(api, r)
+        assert "POST" not in calls
+    else:
+        fresh.execute(api, r)
+        with pytest.raises(Refused):
+            jobs.claim(p, stage, "upload:" + args["sha256"])
+        assert calls.count("POST") == 1
+
+
+def test_no_legacy_or_disabled_execution(profile, monkeypatch):
+    p, api, r, _, calls, _ = case(profile, monkeypatch)
+    jobs.approve(p, r.job_id)
+    with pytest.raises(Refused):
+        server.dispatch(p, "execute_approved", {"job_id": r.job_id})
+    disabled = replace(p, fresh_channel="")
+    with pytest.raises(Refused):
+        server.dispatch(disabled, "execute_fresh", r.model_dump())
+    api.profile = disabled
+    with pytest.raises(Refused):
+        fresh.execute(api, r)
+    assert calls == []

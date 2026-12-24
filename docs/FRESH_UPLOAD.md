@@ -16,3 +16,7 @@ After independent review and rollout, pin the approved image by digest. For one 
 The publisher rechecks approval and one-hour lead before starting and sending each chunk. A final request can succeed remotely after local timeout. Processing cannot be verified before scheduling. A check_studio result may already be scheduled and the upload grant cannot unschedule it. Keep deadlines generous, monitor Studio and use private staging instead if prior processing review or guaranteed cancellation is required.
 
 [Insert](https://developers.google.com/youtube/data/reference/rest/v3/videos/insert) · [Video status](https://developers.google.com/youtube/data/reference/rest/v3/videos#status.publishAt)
+
+## Readback and recovery
+
+Verify the owned video's title, description, category and ordered tag list exactly. Missing fields, including omitted empty tags, leave the attempt at check_studio. No normalization or second insert. A mismatch may already be live or scheduled. This upload-only grant cannot unschedule it. Check native Studio immediately and let the owner decide any intervention there. Never test with a live card. See [human approval design](OWNER_VERIFICATION.md) for a future alternative to terminal confirmation.
