@@ -28,6 +28,36 @@ def count(stats: Json, key: str) -> int | None:
     return int(value)
 
 
+def schedule_evidence(status: Json, checked: datetime) -> Json:
+    """An omitted publishAt is not positive evidence that the slot is free."""
+    checked_at = checked.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    unknown = {"state": "unknown", "checkedAt": checked_at}
+    raw = status.get("publishAt")
+    if (
+        status.get("privacyStatus") != "private"
+        or status.get("uploadStatus") != "processed"
+        or not isinstance(raw, str)
+        or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,3}0{0,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+            raw,
+        )
+        or raw.endswith("-00:00")
+    ):
+        return unknown
+    try:
+        target = datetime.fromisoformat(raw).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return unknown
+    if target <= checked:
+        return unknown
+    return {
+        "state": "scheduled",
+        "checkedAt": checked_at,
+        "publishAt": target.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }
+
+
 def inventory(api: YouTube, playlist: str) -> Json:
     require(re.fullmatch(r"[-_a-zA-Z0-9]{1,100}", playlist))
     ids: dict[str, str] = {}
@@ -67,29 +97,42 @@ def inventory(api: YouTube, playlist: str) -> Json:
         require(re.fullmatch(VIDEO, row[0]))
         ids.setdefault(row[0], "receipt")
     videos: dict[str, Json] = {}
+    seen: set[str] = set()
     for offset in range(0, len(ids), 50):
         batch = list(ids)[offset : offset + 50]
-        for v in api.read(
+        response = api.read(
             "videos", part="snippet,statistics,status,contentDetails", id=",".join(batch)
-        )["items"]:
+        )
+        checked = datetime.now(UTC)
+        require(isinstance(response, dict))
+        items = response["items"]
+        require(isinstance(items, list) and len(items) <= len(batch))
+        for v in items:
+            require(isinstance(v, dict) and isinstance(v.get("snippet"), dict))
             vid, s, stats = v["id"], v["snippet"], v.get("statistics", {})
             require(
-                vid in batch and vid not in videos and s["channelId"] == api.profile.channel,
+                vid in batch and vid not in seen and s.get("channelId") == api.profile.channel,
                 "Channel identity mismatch",
             )
+            seen.add(vid)
             published = datetime.fromisoformat(s["publishedAt"])
             require(published.tzinfo is not None)
-            privacy = v["status"]["privacyStatus"]
+            status = v.get("status")
+            if not isinstance(status, dict) or status.get("privacyStatus") not in (
+                "public",
+                "private",
+                "unlisted",
+            ):
+                continue
+            privacy = status["privacyStatus"]
             duration = v["contentDetails"]["duration"]
-            require(
-                privacy in ("public", "private", "unlisted")
-                and re.fullmatch(r"P[0-9DTHMS]{1,30}", duration)
-            )
+            require(re.fullmatch(r"P[0-9DTHMS]{1,30}", duration))
             videos[vid] = dict(
                 id=vid,
                 source=ids[vid],
                 title=quoted(s["title"]),
                 privacy=privacy,
+                schedule=schedule_evidence(status, checked),
                 publishedAt=published.astimezone(UTC).isoformat(),
                 duration=duration,
                 views=count(stats, "viewCount"),
