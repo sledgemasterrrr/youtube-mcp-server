@@ -84,6 +84,11 @@ from youtube_mcp.tools import adopt_schedule as a
                 "slot",
                 "no_owner",
                 "unsafe",
+                "set_true",
+                "set_false",
+                "missing_echo",
+                "wrong_echo",
+                "changed_answer",
             )
         ],
         "broker_old",
@@ -229,7 +234,10 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         )
         if special:
             assert req.url.params["part"] == "status" and "snippet" not in body
-            assert "containsSyntheticMedia" not in body["status"]
+            if variant in ("set_true", "set_false", "missing_echo", "wrong_echo"):
+                assert body["status"]["containsSyntheticMedia"] is (variant == "set_true")
+            else:
+                assert "containsSyntheticMedia" not in body["status"]
             writes.append(1)
             if variant == "lost":
                 raise httpx.ReadTimeout("fixture")
@@ -239,7 +247,13 @@ def test_once(profile, monkeypatch, tmp_path, fault):
             item["status"].update(body["status"])
             if variant == "drift":
                 item["snippet"]["title"] = "edited"
-            return httpx.Response(200, json={k: item[k] for k in ("etag", "id", "status")})
+            echo = item["status"].copy()
+            item["status"].pop("containsSyntheticMedia", None)
+            if variant == "missing_echo":
+                echo.pop("containsSyntheticMedia")
+            if variant == "wrong_echo":
+                echo["containsSyntheticMedia"] = True
+            return httpx.Response(200, json=dict(etag=item["etag"], id=video, status=echo))
         writes.append(1)
         if fault in ("lost", "broker_lost"):
             raise httpx.ReadTimeout("fixture")
@@ -311,11 +325,16 @@ def test_once(profile, monkeypatch, tmp_path, fault):
             )
             status_pin["from"] = origin
             records["status.json"] = status_pin
+            if variant in ("set_true", "set_false", "missing_echo", "wrong_echo", "changed_answer"):
+                proof["disclosure"].update(
+                    mode="set", source="owner_decision", value=variant == "set_true"
+                )
+                body["status"]["containsSyntheticMedia"] = variant == "set_true"
             if variant == "disclosure":
                 status_pin["disclosure"] = {
                     **status_pin["disclosure"],
                     "mode": "set",
-                    "source": "owner_decision",
+                    "source": "studio",
                 }
             if variant == "unsafe":
                 item["snippet"]["title"] = "PRIVATE TEST"
@@ -447,6 +466,8 @@ def test_once(profile, monkeypatch, tmp_path, fault):
             if case == "replaced":
                 assert call("preview")["publicKey"]["challenge"] != opts["challenge"]
         if special:
+            if variant == "changed_answer":
+                records["status.json"]["disclosure"]["value"] = True
             if variant == "etag":
                 item["etag"] = "changed"
             if variant == "slot":
@@ -474,7 +495,11 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 reservation=res,
             )
 
-        if fault in ("broker", "broker_pk_ok") or special and variant in ("new", "move"):
+        if (
+            fault in ("broker", "broker_pk_ok")
+            or special
+            and variant in ("new", "move", "set_true", "set_false")
+        ):
             receipt = submit()
             assert receipt["state"] == "verified" and receipt == call("receipt", decision=decision)
         else:
@@ -486,7 +511,18 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         assert len(writes) == int(
             fault in ("broker", "broker_lost", "broker_pk_ok")
             or special
-            and variant in ("new", "move", "lost", "stale", "drift")
+            and variant
+            in (
+                "new",
+                "move",
+                "lost",
+                "stale",
+                "drift",
+                "set_true",
+                "set_false",
+                "missing_echo",
+                "wrong_echo",
+            )
         )
         return
 
