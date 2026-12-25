@@ -81,7 +81,9 @@ def local(p: Profile) -> tuple[list[Json], list[Json], list[str]]:
                 known["fresh-slot:" + slot] = state
         require(video is None or re.fullmatch(VIDEO, video))
         require(video or state in ("approved", "check_studio"))
-        receipts.append(dict(action=action, state=state, video=video, media=media, slot=slot))
+        receipts.append(
+            dict(job_id=jid, action=action, state=state, video=video, media=media, slot=slot)
+        )
     attempts: list[Json] = []
     for (key,) in keys[:LOCAL_LIMIT]:
         kind, _, value = key.partition(":")

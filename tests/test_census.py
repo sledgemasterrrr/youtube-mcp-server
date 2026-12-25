@@ -1,4 +1,5 @@
 import hashlib
+import json
 import secrets
 import time
 from dataclasses import replace
@@ -104,6 +105,22 @@ def populate(p):
         db.execute("INSERT INTO attempts VALUES(?)", ("fresh-slot:2030-01-01T00:00:00Z",))
         db.execute("INSERT INTO attempts VALUES(?)", ("schedule:" + "f" * 64,))
         db.execute("INSERT INTO attempts VALUES(?)", ("upload:" + "e" * 64,))
+
+
+def test_receipt_job_ids_across_pages(scan):
+    p, _, _, call = scan
+    populate(p)
+    with database(p) as db:
+        expected = {
+            row["id"]: json.loads(row["plan"])["video_sha256"]
+            for row in db.execute("SELECT id,plan FROM jobs")
+        }
+    first = call()
+    second = call(first["nextCursor"])
+    assert first["scan"] == second["scan"]
+    receipts = first["receipts"] + second["receipts"]
+    assert len(receipts) == len(expected) == 65
+    assert {row["job_id"]: row["media"] for row in receipts} == expected
 
 
 def test_paging(scan):
