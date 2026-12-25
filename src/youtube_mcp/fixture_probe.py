@@ -1,6 +1,7 @@
 """Single-use private fixture conflict check. Never sets a release time."""
 
 import os
+import re
 import time
 from contextlib import closing
 
@@ -27,9 +28,18 @@ def probe(
     require(config["channel"] == p.channel and type(config["since"]) is int)
     native_passkey.validate(config)
     pin = protected("fixture.json")
+    title = pin.get("title", TITLE)
+    require(
+        title == TITLE
+        or re.fullmatch(r"Private silent test pattern [A-Z]", title)
+        or re.fullmatch(
+            r"PRIVATE TEST - (?:[A-Za-z0-9]{1,16} ){0,3}[Pp]ublisher verification", title
+        )
+    )
+    proof = {k: v for k, v in pin.items() if k != "title"}
     require(pin["purpose"] == "disposable-private-if-match-v1" and pin["video"] == r.video)
     require(config["client_sha256"] == pin["client_sha256"] and config["since"] <= pin["issued"])
-    q._check(p, pin, purpose="disposable-private-if-match-v1")
+    q._check(p, proof, purpose="disposable-private-if-match-v1")
     _check_files(p)
     with (
         p.exclusive(),
@@ -55,7 +65,7 @@ def probe(
             else:
                 require(r.action == "fixture_preview" and r.owner is None and r.decision is None)
         q._authorize(p, pin, http)
-        row = q._owned(p, pin, http)
+        row = q._owned_title(p, proof, http, title)
         status = row["status"]
         require(status["embeddable"] is True)
         body = {
@@ -72,14 +82,14 @@ def probe(
         plan = dict(
             purpose=pin["purpose"],
             fixture=pin,
-            title=TITLE,
+            title=title,
             before=status,
             request=body,
             ifMatch=mismatch,
             snapshot=standing.digest(row),
         )
         decision = standing.digest(plan)
-        q._check(p, pin, purpose="disposable-private-if-match-v1")
+        q._check(p, proof, purpose="disposable-private-if-match-v1")
         if r.action == "fixture_preview":
             expires = min(int(time.time()) + 30, pin["issued"] + 300)
             return dict(
@@ -96,13 +106,13 @@ def probe(
             native_passkey.check(db, config, decision, r.owner, consume=True)
             db.execute("INSERT INTO stale_probe VALUES(1,?,?,'held')", (decision, r.video))
         require(protected("fixture.json") == pin and protected("enrollment.json") == config)
-        q._check(p, pin, purpose="disposable-private-if-match-v1")
+        q._check(p, proof, purpose="disposable-private-if-match-v1")
         with closing(_ledger(p)) as db, db:
             native_passkey.check(db, config, decision, r.owner, claimed=True)
         response = http.put(
             DATA + "videos", params={"part": "status"}, headers={"If-Match": mismatch}, json=body
         )
-        after = q._owned(p, pin, http)
+        after = q._owned_title(p, proof, http, title)
         require(response.status_code == 412 and canonical(row) == canonical(after))
         with closing(_ledger(p)) as db, db:
             require(

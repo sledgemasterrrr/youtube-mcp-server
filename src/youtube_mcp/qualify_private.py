@@ -81,6 +81,10 @@ def _authorize(p: Profile, proof: Json, http: httpx.Client) -> None:
 
 
 def _owned(p: Profile, proof: Json, http: httpx.Client) -> Json:
+    return _owned_title(p, proof, http, TITLE)
+
+
+def _owned_title(p: Profile, proof: Json, http: httpx.Client, title: str) -> Json:
     video = proof["video"]
     for endpoint, params in (
         ("channels", {"part": "id", "mine": "true", "maxResults": "2"}),
@@ -100,7 +104,7 @@ def _owned(p: Profile, proof: Json, http: httpx.Client) -> Json:
             require(row["id"] == p.channel)
     preserved(row, p.channel, video)
     check_etag(row["etag"])
-    require(row["snippet"]["title"] == TITLE)
+    require(row["snippet"]["title"] == title)
     status = row["status"]
     require(
         status["privacyStatus"] == "private"
