@@ -20,6 +20,7 @@ from youtube_mcp.jobs import canonical
 from youtube_mcp.management import candidate_only
 from youtube_mcp.media import opened
 from youtube_mcp.qualification import _check_files, _ledger
+from youtube_mcp.tools.adoption import disclosure
 from youtube_mcp.tools.publishing import Upload
 from youtube_mcp.tools.queue_review import check_etag, preserved
 from youtube_mcp.utils.quota import quota
@@ -189,21 +190,22 @@ def schedule(
         require(
             set(status) <= set(q.FIELDS) | {"uploadStatus", "madeForKids", "containsSyntheticMedia"}
         )
-        require(
-            "containsSyntheticMedia" in status
-            and status["containsSyntheticMedia"] is spec.synthetic_media
-            and status["selfDeclaredMadeForKids"] is spec.made_for_kids
-        )
+        evidence = disclosure(pin, before)
+        require(evidence["value"] is spec.synthetic_media)
+        require(status["selfDeclaredMadeForKids"] is spec.made_for_kids)
         require(spec.file == before["fileDetails"]["fileName"])
         snippet = spec.metadata()["snippet"]
         if "defaultLanguage" in before["snippet"]:
             snippet["defaultLanguage"] = before["snippet"]["defaultLanguage"]
-        change = {k: status[k] for k in (*q.FIELDS, "containsSyntheticMedia")}
+        change = {k: status[k] for k in q.FIELDS}
+        if evidence["mode"] == "set":
+            change["containsSyntheticMedia"] = spec.synthetic_media
         change["publishAt"] = target
         body = dict(id=video, snippet=snippet, status=change)
         plan = dict(
             channel=p.channel,
             media=pin["sha256"],
+            disclosure=evidence,
             snapshot=preserved(before, p.channel, video),
             etag=before["etag"],
             body=body,
@@ -298,9 +300,16 @@ def schedule(
         echo = response.json()
         check_etag(echo["etag"])
         require(q._match(echo) != q._match(before))
+        expected = {**status, "publishAt": target}
+        expected.pop("containsSyntheticMedia", None)
         for result in (echo, owned(p, http, video)):
             require(result["id"] == video and result["snippet"]["channelId"] == p.channel)
-            require(canonical(result["status"]) == canonical({**status, "publishAt": target}))
+            observed = result["status"].copy()
+            if "containsSyntheticMedia" in observed or (
+                result is echo and evidence["mode"] == "set"
+            ):
+                require(observed.pop("containsSyntheticMedia", None) is spec.synthetic_media)
+            require(canonical(observed) == canonical(expected))
             require(all(result["snippet"].get(k) == v for k, v in snippet.items()))
         require(result["etag"] == echo["etag"])
         with closing(_ledger(p)) as db, db:

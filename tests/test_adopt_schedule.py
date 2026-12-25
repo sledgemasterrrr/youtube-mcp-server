@@ -33,6 +33,15 @@ from youtube_mcp.tools import adopt_schedule as a
         "qualified",
         "unbound",
         "missing_disclosure",
+        "set_true",
+        "set_false",
+        "wrong_echo",
+        "no_echo",
+        "wrong_list",
+        "wrong_source",
+        "wrong_etag",
+        "wrong_value",
+        "broker_proof_change",
         "channel",
         "readback",
         "grant",
@@ -73,7 +82,9 @@ from youtube_mcp.tools import adopt_schedule as a
 def test_once(profile, monkeypatch, tmp_path, fault):
     p, pin, item = fixture(profile)
     video = pin.video
-    item["status"]["containsSyntheticMedia"] = False
+    setting = fault in ("set_true", "set_false", "wrong_echo", "no_echo", "broker_pk_ok")
+    synthetic = fault in ("set_true", "broker_pk_ok")
+    item["status"].pop("containsSyntheticMedia", None)
     raw = b"0000ftypisom"
     (p.media / "source.mp4").write_bytes(raw)
     item["fileDetails"] = {"fileName": "source.mp4", "fileSize": str(len(raw))}
@@ -87,7 +98,7 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         title="New title",
         category_id="28",
         made_for_kids=False,
-        synthetic_media=False,
+        synthetic_media=synthetic,
     )
     target = "2031-01-01T00:00:00Z"
     if fault == "late":
@@ -109,6 +120,14 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         client_sha256=hashlib.sha256(b"fixture").hexdigest(),
         queue_key=key.public_key().public_bytes_raw().hex(),
     )
+    if fault != "missing_disclosure":
+        proof["disclosure_etag"] = "old" if fault == "wrong_etag" else item["etag"]
+        proof["disclosure"] = dict(
+            mode="set" if setting else "preserve",
+            source="owner_decision" if setting or fault == "wrong_source" else "studio",
+            value=True if fault == "wrong_value" else synthetic,
+            evidence="3" * 64,
+        )
     records = {"owner.json": proof}
 
     def confirm(plan, decision):
@@ -134,9 +153,9 @@ def test_once(profile, monkeypatch, tmp_path, fault):
     monkeypatch.setattr(a, "confirm", confirm)
     monkeypatch.setenv("YT_NATIVE_MANAGEMENT_CHANNEL", "other" if fault == "channel" else p.channel)
     monkeypatch.setenv("YT_NATIVE_EXECUTE", "off" if fault == "off" else "one-existing-release")
-    status = {k: item["status"][k] for k in (*a.q.FIELDS, "containsSyntheticMedia")}
-    if fault == "missing_disclosure":
-        del item["status"]["containsSyntheticMedia"]
+    status = {k: item["status"][k] for k in a.q.FIELDS}
+    if setting:
+        status["containsSyntheticMedia"] = synthetic
     body = dict(
         id=video, snippet=spec.metadata()["snippet"], status={**status, "publishAt": target}
     )
@@ -195,7 +214,17 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         item["etag"] = "updated"
         item["snippet"].update(body["snippet"])
         item["status"].update(body["status"])
-        return httpx.Response(200, json={**item, "id": "wrong" if fault == "echo" else video})
+        echoed = item["status"].copy()
+        item["status"].pop("containsSyntheticMedia", None)
+        if fault == "wrong_list":
+            item["status"]["containsSyntheticMedia"] = True
+        if fault == "wrong_echo":
+            echoed["containsSyntheticMedia"] = True
+        if fault == "no_echo":
+            echoed.pop("containsSyntheticMedia")
+        return httpx.Response(
+            200, json={**item, "status": echoed, "id": "wrong" if fault == "echo" else video}
+        )
 
     if fault.startswith("broker"):
         from youtube_mcp import native_broker as nb
@@ -260,6 +289,8 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         preview = call("preview")
         decision = preview["decision"]
         assert preview["body"] == body and not writes
+        assert preview["disclosure"] == proof["disclosure"]
+        assert "containsSyntheticMedia" not in preview["prior"]
 
         def sign(role, sk, claim):
             message = (
@@ -336,6 +367,8 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 )
             if case == "replaced":
                 assert call("preview")["publicKey"]["challenge"] != opts["challenge"]
+        if fault == "broker_proof_change":
+            proof["disclosure"]["evidence"] = "4" * 64
         if fault == "broker_tamper":
             item["etag"] = "tampered"
         if fault == "broker_stop":
@@ -371,7 +404,7 @@ def test_once(profile, monkeypatch, tmp_path, fault):
     if fault == "preview":
         assert execute() == "preview" and not writes
         return
-    if fault == "ok":
+    if fault in ("ok", "set_true", "set_false"):
         assert execute() == "verified_synthetic"
     else:
         with pytest.raises((Refused, httpx.ReadTimeout, InvalidSignature)):
@@ -379,7 +412,21 @@ def test_once(profile, monkeypatch, tmp_path, fault):
     if writes:
         with pytest.raises(Refused):
             execute()
-    assert len(writes) == int(fault in ("ok", "stale", "lost", "echo", "readback"))
+    assert len(writes) == int(
+        fault
+        in (
+            "ok",
+            "stale",
+            "lost",
+            "echo",
+            "readback",
+            "set_true",
+            "set_false",
+            "wrong_echo",
+            "no_echo",
+            "wrong_list",
+        )
+    )
 
 
 def test_real_command_default_off(profile, monkeypatch):
