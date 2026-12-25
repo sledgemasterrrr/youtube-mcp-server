@@ -16,7 +16,7 @@ from youtube_mcp.tools import fresh
 DATA = b"0000ftypisom" + b"a" * 32
 
 
-def case(profile, monkeypatch, letter="a", failure="", *, intake=False):
+def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=False):
     clock = [1900000000]
     monkeypatch.setattr(time, "time", lambda: clock[0])
 
@@ -68,6 +68,8 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False):
             synthetic_media=True,
         ),
     )
+    if legacy:
+        args.update(notify_subscribers=True, legacy_handoff_digest="a" * 64)
     row = server.dispatch(p, "preview_fresh", args)
     request = fresh.Execute(
         job_id=row["job_id"], channel=channel, publish_at=target, confirm="SCHEDULE PUBLIC"
@@ -81,7 +83,7 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False):
                 200, json={"items": [{"id": "wrong" if failure == "identity" else channel}]}
             )
         if req.method == "POST":
-            assert req.url.params["notifySubscribers"] == "false"
+            assert req.url.params["notifySubscribers"] == ("true" if legacy else "false")
             assert json.loads(req.content)["status"] == dict(
                 privacyStatus="private",
                 publishAt=target,
@@ -299,3 +301,26 @@ def test_no_legacy_or_disabled_execution(profile, monkeypatch):
     with pytest.raises(Refused):
         fresh.execute(api, r)
     assert calls == []
+
+
+def test_legacy_notifications(profile, monkeypatch):
+    p, api, r, args, calls, _ = case(profile, monkeypatch, legacy=True)
+    plan = jobs.status(p, r.job_id)["plan"]
+    assert plan["notify_subscribers"] is True and plan["legacy_handoff_digest"] == "a" * 64
+    for field in ("notify_subscribers", "legacy_handoff_digest"):
+        with pytest.raises(Refused):
+            server.dispatch(p, "preview_fresh", {k: v for k, v in args.items() if k != field})
+    other = server.dispatch(p, "preview_fresh", {**args, "legacy_handoff_digest": "b" * 64})
+    assert other["job_id"] != r.job_id
+    monkeypatch.setenv("YT_LEGACY_NOTIFY_JOB", r.job_id)
+    with pytest.raises(Refused):
+        fresh.execute(api, r)
+    jobs.approve(p, r.job_id)
+    monkeypatch.setenv("YT_LEGACY_NOTIFY_JOB", other["job_id"])
+    with pytest.raises(Refused):
+        fresh.execute(api, r)
+    assert not calls
+    monkeypatch.setenv("YT_LEGACY_NOTIFY_JOB", r.job_id)
+    assert fresh.execute(api, r)["state"] == "scheduled_processing_unverified"
+    fresh.execute(api, r)
+    assert calls.count("POST") == 1
