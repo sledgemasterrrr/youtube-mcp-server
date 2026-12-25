@@ -77,7 +77,12 @@ class YouTube:
         return resource
 
     def upload(
-        self, video: Media, metadata: Json, *, guard: Callable[[], None] | None = None
+        self,
+        video: Media,
+        metadata: Json,
+        *,
+        notify_subscribers: bool = False,
+        guard: Callable[[], None] | None = None,
     ) -> Json:
         if guard:
             guard()
@@ -87,7 +92,7 @@ class YouTube:
             params={
                 "part": "snippet,status",
                 "uploadType": "resumable",
-                "notifySubscribers": "false",
+                "notifySubscribers": "true" if notify_subscribers is True else "false",
             },
             headers={
                 "X-Upload-Content-Type": video.mime,
