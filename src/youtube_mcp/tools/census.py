@@ -34,18 +34,21 @@ def enabled(p: Profile) -> bool:
 def local(p: Profile) -> tuple[list[Json], list[Json], list[str]]:
     with database(p) as db:
         rows = db.execute(
-            "SELECT id,plan,state,video FROM jobs WHERE state!='preview' ORDER BY id LIMIT ?",
+            "SELECT id,plan,state,video,expires FROM jobs "
+            "WHERE state!='preview' ORDER BY id LIMIT ?",
             (LOCAL_LIMIT + 1,),
         ).fetchall()
         keys = db.execute(
             "SELECT fingerprint FROM attempts ORDER BY fingerprint LIMIT ?", (LOCAL_LIMIT + 1,)
         ).fetchall()
+        now = time.time()
+    attempted = {row[0] for row in keys}
     reasons = []
     if len(rows) > LOCAL_LIMIT or len(keys) > LOCAL_LIMIT:
         reasons.append("local_limit")
     receipts: list[Json] = []
     known: dict[str, str] = {}
-    for jid, raw, state, video in rows[:LOCAL_LIMIT]:
+    for jid, raw, state, video, expires in rows[:LOCAL_LIMIT]:
         require(hashlib.sha256(raw.encode()).hexdigest() == jid)
         plan = json.loads(raw)
         action = plan["action"]
@@ -81,6 +84,17 @@ def local(p: Profile) -> tuple[list[Json], list[Json], list[str]]:
                 known["fresh-slot:" + slot] = state
         require(video is None or re.fullmatch(VIDEO, video))
         require(video or state in ("approved", "check_studio"))
+        if (
+            state == "approved"
+            and action in ("stage", "fresh")
+            and video is None
+            and type(expires) is int
+            and 0 < expires <= now
+            and not reasons
+            and key not in attempted
+            and (action == "stage" or "fresh-slot:" + slot not in attempted)
+        ):
+            state = "expired_unsubmitted"
         receipts.append(dict(action=action, state=state, video=video, media=media, slot=slot))
     attempts: list[Json] = []
     for (key,) in keys[:LOCAL_LIMIT]:

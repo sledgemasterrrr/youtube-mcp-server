@@ -209,3 +209,38 @@ def test_wire(scan, monkeypatch):
         assert data["complete"] and data["videos"] == []
     monkeypatch.delenv("YT_CENSUS_CHANNEL")
     assert "channel_census" not in server.catalog(p)
+
+
+def test_expired_unsubmitted(scan):
+    p, _, _, _ = scan
+    slot = "2030-01-01T00:00:00Z"
+    past = int(time.time()) - 60
+    with database(p) as db:
+        for i in range(5):
+            plan = dict(channel=p.channel, action="stage", video_sha256=f"{i:064x}")
+            if i in (1, 2):
+                plan.update(action="fresh", publish_at=slot)
+            raw = jobs.canonical(plan)
+            db.execute(
+                "INSERT INTO jobs VALUES(?,?,'approved',?,?,0)",
+                (
+                    hashlib.sha256(raw.encode()).hexdigest(),
+                    raw,
+                    past + 600 if i == 3 else past,
+                    "abcdefghijk" if i == 4 else None,
+                ),
+            )
+        db.execute("INSERT INTO attempts VALUES(?)", (f"upload:{2:064x}",))
+
+    def expired():
+        receipts, attempts, reasons = census.local(p)
+        assert not reasons and all(a["state"] == "historical_unknown" for a in attempts)
+        return {r["media"] for r in receipts if r["state"] == "expired_unsubmitted"}
+
+    assert expired() == {f"{0:064x}", f"{1:064x}"}
+    with database(p) as db:
+        db.execute("INSERT INTO attempts VALUES(?)", ("fresh-slot:" + slot,))
+    assert expired() == {f"{0:064x}"}
+    with database(p) as db:
+        assert db.execute("SELECT count(*) FROM jobs WHERE state='approved'").fetchone()[0] == 5
+        assert db.execute("SELECT count(*) FROM attempts").fetchone()[0] == 2
