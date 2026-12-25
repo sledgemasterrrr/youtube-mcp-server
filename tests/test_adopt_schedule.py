@@ -38,6 +38,25 @@ from youtube_mcp.tools import adopt_schedule as a
         "held",
         "tty",
         "broker",
+        *[
+            "broker_pk_" + case
+            for case in (
+                "ok",
+                "origin",
+                "rp",
+                "frame",
+                "uv",
+                "up",
+                "wrong",
+                "expired",
+                "queue",
+                "changed",
+                "replaced",
+                "count",
+                "credential",
+                "legacy",
+            )
+        ],
         "broker_old",
         "broker_wrong",
         "broker_tamper",
@@ -210,6 +229,31 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 b, "native_schedule", dict(channel=p.channel, video=video, action=action, **kwargs)
             )
 
+        pk = fault.startswith("broker_pk_")
+        if pk:
+            import cbor2
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import ec
+
+            from youtube_mcp.native_passkey import enc
+
+            device = ec.generate_private_key(ec.SECP256R1())
+            point = device.public_key().public_numbers()
+            rp = "review.example"
+            credential = enc(b"fixture-id")
+            enrollment = records["enrollment.json"]
+            del enrollment["owner_key"]
+            enrollment["passkey"] = dict(
+                id=credential,
+                userHandle=enc(b"fixture-owner"),
+                counter=1,
+                rpId=rp,
+                publicKey=enc(
+                    cbor2.dumps(
+                        {1: 2, 3: -7, -1: 1, -2: point.x.to_bytes(32), -3: point.y.to_bytes(32)}
+                    )
+                ),
+            )
         preview = call("preview")
         decision = preview["decision"]
         assert preview["body"] == body and not writes
@@ -241,6 +285,54 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 checked=1900000000,
             ),
         )
+        if pk and fault != "broker_pk_legacy":
+            case = fault.removeprefix("broker_pk_")
+            opts = preview["publicKey"]
+            assert (
+                opts["userVerification"] == "required"
+                and opts["allowCredentials"][0]["id"] == credential
+            )
+            client = json.dumps(
+                dict(
+                    type="webauthn.get",
+                    origin="https://" + ("wrong.example" if case == "origin" else rp),
+                    crossOrigin=case == "frame",
+                    challenge=opts["challenge"],
+                )
+            ).encode()
+            data = (
+                hashlib.sha256(("wrong.example" if case == "rp" else rp).encode()).digest()
+                + bytes([{"uv": 1, "up": 4}.get(case, 5)])
+                + (1 if case == "count" else 2).to_bytes(4)
+            )
+            sig = device.sign(data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
+            if case == "credential":
+                credential = enc(b"other")
+            approval = dict(
+                id=credential,
+                rawId=credential,
+                type="public-key",
+                response=dict(
+                    clientDataJSON=enc(client),
+                    authenticatorData=enc(data),
+                    signature=enc(sig if case != "wrong" else b"invalid"),
+                    userHandle=None,
+                ),
+            )
+            if case == "expired":
+                monkeypatch.setattr(a.time, "time", lambda: 1900000030)
+                res = sign("native-reservation", key, {**res["claim"], "checked": 1900000030})
+            if case == "queue":
+                res = sign("native-reservation", owner, res["claim"])
+            if case == "changed":
+                decision = "d" * 64
+                res = sign(
+                    "native-reservation",
+                    key,
+                    {**res["claim"], "id": decision, "decision": decision},
+                )
+            if case == "replaced":
+                assert call("preview")["publicKey"]["challenge"] != opts["challenge"]
         if fault == "broker_tamper":
             item["etag"] = "tampered"
         if fault == "broker_stop":
@@ -258,7 +350,7 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 reservation=res,
             )
 
-        if fault == "broker":
+        if fault in ("broker", "broker_pk_ok"):
             receipt = submit()
             assert receipt["state"] == "verified" and receipt == call("receipt", decision=decision)
         else:
@@ -267,7 +359,7 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         if writes:
             with pytest.raises(Refused):
                 submit()
-        assert len(writes) == int(fault in ("broker", "broker_lost"))
+        assert len(writes) == int(fault in ("broker", "broker_lost", "broker_pk_ok"))
         return
 
     def execute():

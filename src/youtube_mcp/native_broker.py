@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from youtube_mcp import standing
+from youtube_mcp import native_passkey, standing
 from youtube_mcp.api import Json
 from youtube_mcp.config import Profile, Refused, require, secret
 from youtube_mcp.qualification import _check_files, _ledger
@@ -57,17 +57,16 @@ def enrollment(p: Profile) -> Json:
     config = protected("enrollment.json")
     require(config["channel"] == p.channel and config["enabled"] is True)
     require(type(config["since"]) is int and config["since"] <= time.time())
-    require(
-        all(
-            re.fullmatch("[0-9a-f]{64}", config[k])
-            for k in ("owner_key", "queue_key", "client_sha256")
-        )
-    )
-    require(config["owner_key"] != config["queue_key"])
+    require(all(re.fullmatch("[0-9a-f]{64}", config[k]) for k in ("queue_key", "client_sha256")))
+    if "passkey" in config:
+        native_passkey.validate(config)
+    else:
+        require(re.fullmatch("[0-9a-f]{64}", config["owner_key"]))
+        require(config["owner_key"] != config["queue_key"])
     return config
 
 
-def authorize(p: Profile, r: Request, pin: Json, decision: str) -> Json:
+def authorize(p: Profile, r: Request, pin: Json, decision: str, *, claimed: bool = False) -> Json:
     from youtube_mcp.tools.adopt_schedule import reservation
 
     config = enrollment(p)
@@ -83,6 +82,15 @@ def authorize(p: Profile, r: Request, pin: Json, decision: str) -> Json:
     )
     if r.owner is None or r.reservation is None:
         raise Refused("Both proofs required")
+    if "passkey" in config:
+        with closing(_ledger(p)) as db, db:
+            issued = native_passkey.check(db, config, decision, r.owner, claimed=claimed)
+        claim = reservation(pin, decision, r.reservation)
+        require(
+            claim["id"] == decision
+            and max(config["since"], pin["issued"]) <= issued <= claim["checked"]
+        )
+        return claim
     owner = r.owner["claim"]
     require(set(owner) == {"purpose", "channel", "decision", "issued", "nonce"})
     require(
