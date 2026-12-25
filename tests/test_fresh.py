@@ -16,7 +16,7 @@ from youtube_mcp.tools import fresh
 DATA = b"0000ftypisom" + b"a" * 32
 
 
-def case(profile, monkeypatch, letter="a", failure=""):
+def case(profile, monkeypatch, letter="a", failure="", *, intake=False):
     clock = [1900000000]
     monkeypatch.setattr(time, "time", lambda: clock[0])
 
@@ -30,7 +30,24 @@ def case(profile, monkeypatch, letter="a", failure=""):
     p = replace(profile, mode="stage", channel=channel, fresh_channel=channel)
     sha = hashlib.sha256(DATA).hexdigest()
     file = f"release-{sha}.mp4"
-    (p.media / file).write_bytes(DATA)
+    if intake:
+        import base64
+
+        from youtube_mcp.tools import intake as staging
+
+        monkeypatch.setattr(staging, "ROOT", p.media)
+        monkeypatch.setenv("YT_INTAKE_CHANNEL", channel)
+        params = dict(channel=channel, sha256=sha, length=len(DATA))
+        ticket = server.dispatch(p, "media_begin", params)["ticket"]
+        params["ticket"] = ticket
+        server.dispatch(
+            p,
+            "media_chunk",
+            dict(**params, offset=0, checksum=sha, data=base64.b64encode(DATA).decode()),
+        )
+        assert server.dispatch(p, "media_finish", params)["state"] == "sealed"
+    else:
+        (p.media / file).write_bytes(DATA)
     target = (
         datetime.fromtimestamp(clock[0] + (3700 if failure == "chunk_lead" else 7200), UTC)
         .isoformat()

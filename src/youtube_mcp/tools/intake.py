@@ -5,6 +5,7 @@ import hashlib
 import os
 import secrets
 import stat
+import time
 from pathlib import Path
 
 from pydantic import Field
@@ -134,6 +135,10 @@ def handle(p: Profile, r: Begin) -> Json:
                 os.close(directory)
             with database(p) as db:
                 db.execute("UPDATE intake SET sealed=1 WHERE ticket=?", (ticket,))
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS intake_seals(sha TEXT PRIMARY KEY, at_s INTEGER)"
+                )
+                db.execute("INSERT INTO intake_seals VALUES(?,?)", (r.sha256, int(time.time())))
             return dict(
                 state="sealed", file=final.name, sha256=r.sha256, length=size, channel=p.channel
             )

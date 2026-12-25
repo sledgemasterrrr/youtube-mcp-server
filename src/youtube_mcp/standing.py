@@ -54,6 +54,8 @@ def validate(
     now: int,
     created: int,
     media_sha: str,
+    *,
+    lease_role: str = "lease",
 ) -> None:
     check(
         len(pins) == 3
@@ -67,7 +69,7 @@ def validate(
     for key, role, data in zip(
         pins[channel], ("lease", "claim", "census"), (lease, claim, census), strict=True
     ):
-        verify(key, role, data, signatures[role])
+        verify(key, lease_role if role == "lease" else role, data, signatures[role])
     check(set(lease) == set("channel start end limit horizon jobs purpose".split()))
     check(lease["channel"] == channel and lease["purpose"] == "standing-fresh-production-v1")
     start, end, limit, horizon = (lease[k] for k in ("start", "end", "limit", "horizon"))
@@ -156,6 +158,87 @@ def stop(p: Profile, request: Stop) -> Json:
     return {"stopped": request.lease}
 
 
+def production_role(
+    p: Profile,
+    plan: Json,
+    proof: Proof,
+    created: int,
+    db: sqlite3.Connection,
+    pins: Json,
+    keys: dict[str, list[bytes]],
+) -> str:
+    """Authorize a single new production job under an independently pinned owner mandate."""
+    check(os.getenv("YT_PRODUCTION_CHANNEL") == p.channel)
+    check(os.getenv("YT_INTAKE_CHANNEL") == p.channel)
+    check(set(pins) == {"profiles", "active", "since", "policy", "signature"})
+    policy = pins["policy"]
+    pid = digest(policy)
+    check(pins["active"] == pid and type(pins["since"]) is int)
+    verify(keys[p.channel][0], "production-policy", policy, bytes.fromhex(pins["signature"]))
+    check(
+        set(policy)
+        == set(
+            "purpose channel signer claim_key census_key start end limit daily horizon category made_for_kids excluded".split()
+        )
+    )
+    check(policy["purpose"] == "new-production-only-v1" and policy["channel"] == p.channel)
+    check(
+        policy["claim_key"] == keys[p.channel][1].hex()
+        and policy["census_key"] == keys[p.channel][2].hex()
+    )
+    check(re.fullmatch("[0-9a-f]{64}", policy["signer"]))
+    signer = bytes.fromhex(policy["signer"])
+    check(all(signer not in group for group in keys.values()))
+    check(len(keys[p.channel]) == 3 and len({k for group in keys.values() for k in group}) == 9)
+    start, end, limit, daily, horizon = (
+        policy[k] for k in ("start", "end", "limit", "daily", "horizon")
+    )
+    check(all(type(v) is int for v in (start, end, limit, daily, horizon)))
+    check(1 <= daily <= 3 and daily <= limit <= 90 and 3600 < horizon <= 604800)
+    lease = proof.lease
+    now = int(time.time())
+    check(
+        pins["since"]
+        <= start
+        <= lease["start"]
+        < created
+        <= now
+        < lease["end"]
+        <= end
+        <= start + 90 * 86400
+    )
+    check(lease["jobs"] == [digest(plan)] and lease["limit"] == 1 and lease["horizon"] <= horizon)
+    meta = plan["metadata"]
+    check(
+        meta["category_id"] == policy["category"]
+        and meta["made_for_kids"] is policy["made_for_kids"]
+    )
+    excluded = policy["excluded"]
+    check(type(excluded) is list and all(re.fullmatch("[0-9a-f]{64}", x) for x in excluded))
+    sha = plan["video_sha256"]
+    check(sha not in excluded)
+    check(
+        db.execute(
+            "SELECT 1 FROM intake JOIN intake_seals USING(sha) WHERE sha=? AND sealed=1 AND at_s>? AND at_s<=?",
+            (sha, start, created),
+        ).fetchone()
+    )
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_stops'").fetchone():
+        check(not db.execute("SELECT 1 FROM standing_stops WHERE lease=?", (pid,)).fetchone())
+    # Count held attempts too, even when a new one-job lease is issued.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_claims'").fetchone():
+        for since, cap in ((start, limit), (now - 86400, daily)):
+            check(
+                db.execute(
+                    "SELECT count(*) FROM standing_claims WHERE started>=? AND job<>?",
+                    (since, digest(plan)),
+                ).fetchone()[0]
+                < cap
+            )
+    keys[p.channel][0] = signer
+    return "production-lease/" + pid
+
+
 def guard(
     p: Profile, plan: Json, proof: Proof, created: int, *, db: sqlite3.Connection | None = None
 ) -> None:
@@ -171,14 +254,18 @@ def guard(
         )
     check(enabled(p))
     pins = json.loads(secret(p.secrets / "standing.json"))
-    check(set(pins) == {"profiles", "active", "since"})
-    check(
-        pins["active"] == digest(proof.lease)
-        and type(pins["since"]) is int
-        and pins["since"] <= proof.lease["start"]
-    )
     check(set(proof.signatures) == {"lease", "claim", "census"})
     keys = {ch: [bytes.fromhex(k) for k in group] for ch, group in pins["profiles"].items()}
+    role = "lease"
+    if "policy" in pins:
+        role = production_role(p, plan, proof, created, db, pins, keys)
+    else:
+        check(set(pins) == {"profiles", "active", "since"})
+        check(
+            pins["active"] == digest(proof.lease)
+            and type(pins["since"]) is int
+            and pins["since"] <= proof.lease["start"]
+        )
     validate(
         keys,
         p.channel,
@@ -190,6 +277,7 @@ def guard(
         int(time.time()),
         created,
         plan["video_sha256"],
+        lease_role=role,
     )
 
 

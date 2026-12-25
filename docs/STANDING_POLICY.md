@@ -36,3 +36,80 @@ The authenticated execute_standing request extends execute_fresh. It carries job
 The publisher requires a new preview created strictly after lease start. It measures bytes, verifies the channel and atomically records the capability receipt digest, quota consumption against the lease, shared media and slot attempts and check_studio state before initiating a resumable upload. Existing manual approvals are ineligible. The manual path retains its own approval requirement. Guards recheck proofs, pins, lead and stops between requests. The 30-second census bound also applies during transfer. Long transfers can end held and need manual reconciliation. Never refresh evidence to replay a possibly submitted job. The dashboard must retain signed originals and handle all uncertainty, including pre-claim holds outside the publisher. No live qualification has occurred.
 
 The census must still be fresh immediately before the session POST and every PUT, including the final committing chunk. A delayed final response can complete read-only receipt verification after admission expires. A lost response stays held. Transfers exceeding the proof window before their last chunk require an independently authenticated renewal mechanism that is not implemented. Never restart or replay them.
+
+## Optional unattended new-production mode
+
+This separate opt-in permits future jobs within one owner-signed policy.
+It never adopts an existing draft, backfills an old seal or grants a new
+Google scope. Existing manual approvals and fixed batches are unchanged.
+A successful insert schedules public release even if the dashboard goes
+offline. The upload grant cannot cancel it.
+
+### One-time operator setup per authorization period
+
+1. Use a dedicated production approval service. It may sign only validated
+   new production jobs from the authorized workflow. It must independently
+   verify source provenance, content rights, exact metadata, audience and
+   disclosure. It must exclude all samples, prior uploads, held media and
+   test assets even if renamed. Never expose this signing key to an agent,
+   uploader, queue signer or browser. Neither a title nor a hash proves
+   rights. Block issuance when classification or history is unavailable.
+2. Independently confirm the profile and signer fingerprints. The owner
+   signs the following exact policy object under role production-policy
+   with the existing offline channel owner Ed25519 key. The browser passkey
+   for native edits is unrelated. Keep the owner key offline.
+   Use Unix integer seconds and lowercase hex for all digests and keys.
+   Each object has exactly these fields.
+
+   * purpose equals new-production-only-v1, channel equals the exact channel.
+   * signer, claim_key and census_key are distinct raw public keys. The last
+     two must match the profile pins. Use a unique signer for each channel.
+   * start and end bound the grant to at most 90 days. Set start after
+     reconciliation, never backdate. No automatic renewal.
+   * daily limits attempts to 1–3 per rolling 86400 seconds. limit caps total
+     attempts from start at daily through 90. Held attempts consume capacity.
+   * horizon is 3601–604800 seconds. category is the allowed category ID
+     string and made_for_kids is the exact boolean audience setting.
+   * excluded is an array of SHA-256 hex digests for known blocked media.
+     Include existing drafts and test assets. The independent census must
+     also cover new holds since enrollment.
+3. Install protected standing.json with exactly profiles and since as above,
+   policy, signature (owner signature hex) and active equal to digest(policy).
+   Keep an independent secure backup of the ledger. Pin only one active
+   policy. Refuse rollback or overlapping authority. Set YT_FRESH_CHANNEL,
+   YT_INTAKE_CHANNEL, YT_STANDING_CHANNEL and YT_PRODUCTION_CHANNEL all to
+   this exact stage channel only after separate commissioning approval.
+   Retain private mTLS, bearer auth and isolated staging mounts.
+   To revoke use stop_standing with lease equal to digest(policy) signed
+   by the owner as above. Also disarm the profile for maintenance. Keep
+   all stop and claim rows. Revocation cannot recall accepted writes.
+
+### Dashboard adapter
+
+Use the authenticated existing private MCP transport. Do not use the
+nine-item migration batch reviewer to issue new-production permissions.
+No new approval endpoint exists. The protected backend needs a dedicated
+producer adapter and trusted D1 reservation and census issuers.
+
+1. Use media_begin, private chunk transfer and media_finish on the selected
+   profile. Only local seals recorded strictly after policy start qualify.
+   Preview through preview_fresh after the lease start second. Verify
+   returned job_id equals digest(plan) including default fields.
+2. Create the same v1 lease as above with jobs equal to [job_id], limit 1,
+   start no earlier than policy start and before preview creation, end
+   within seven days of start and within policy end. Use a horizon no greater
+   than the policy. Require an exact UTC slot more than one hour ahead
+   within both bounds. The production signer signs the lease under role
+   production-lease/ followed immediately by digest(policy). For all roles
+   use the existing prefix, NUL and canonical object bytes. Do not send
+   the policy or trust roots over MCP.
+3. Reserve durably then collect complete independent evidence. Claim and
+   census use the unchanged roles and fields above with lease equal to
+   digest(lease), not digest(policy). Call execute_standing once with the
+   same proof envelope including signatures.lease for the production
+   signature. Inspect job_status on uncertainty. Never issue a replacement
+   claim after an ambiguous outcome. Processing pending is not publication.
+
+The tests exercise the private MCP handler and synthetic provider. Real
+producer admission, signer provisioning, dashboard adapter, full census,
+transfer timing and provider behavior need separate qualification.
