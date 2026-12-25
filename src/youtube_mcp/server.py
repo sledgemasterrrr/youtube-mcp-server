@@ -1,6 +1,7 @@
 """Authenticated stateless MCP over HTTP or a trusted local stdio pipe."""
 
 import argparse
+import hashlib
 import hmac
 import json
 import logging
@@ -261,6 +262,36 @@ class PrivateHTTP:
 
         self.lifecycle = Starlette(lifespan=lifespan)
 
+    def sealed(self, headers: Headers) -> Response:
+        def one(key: str) -> str:
+            values = headers.getlist("x-media-" + key)
+            require(len(values) == 1)
+            return values[0]
+
+        def number(key: str) -> int:
+            value = one(key)
+            require(re.fullmatch(r"0|[1-9][0-9]{0,9}", value))
+            return int(value)
+
+        require(headers.getlist("content-length") in ([], ["0"]))
+        require(not any(k in headers for k in ("transfer-encoding", "content-encoding", "range")))
+        spec = intake.Begin(channel=one("channel"), sha256=one("sha256"), length=number("length"))
+        offset = number("offset")
+        with self.profile.exclusive():
+            data = intake.read_sealed(self.profile, spec, offset)
+        return Response(
+            data,
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "private, no-store, no-transform",
+                "X-Media-Channel": spec.channel,
+                "X-Media-Length": str(spec.length),
+                "X-Media-Sha256": spec.sha256,
+                "X-Media-Offset": str(offset),
+                "X-Media-Checksum": hashlib.sha256(data).hexdigest(),
+            },
+        )
+
     async def binary(self, headers: Headers, receive: Receive) -> Response:
         def one(name: str) -> str:
             values = headers.getlist(name)
@@ -329,6 +360,23 @@ class PrivateHTTP:
             response = Response(status_code=400)
         elif scope["path"] == "/health" and scope["method"] == "GET":
             response = Response(status_code=204)
+        elif (
+            scope["path"] == "/private/media-sealed"
+            and scope.get("raw_path") == b"/private/media-sealed"
+            and intake.enabled(self.profile)
+            and os.getenv("YT_SEALED_READ_CHANNEL") == self.profile.channel
+        ):
+            if scope["method"] != "GET" or origins:
+                response = Response(status_code=403)
+            elif not self.bulk_lock.acquire(blocking=False):
+                response = Response(status_code=429)
+            else:
+                try:
+                    response = await anyio.to_thread.run_sync(self.sealed, headers)
+                except Exception:
+                    response = Response(status_code=400)
+                finally:
+                    self.bulk_lock.release()
         elif (
             scope["path"] == "/private/media-block"
             and scope.get("raw_path") == b"/private/media-block"

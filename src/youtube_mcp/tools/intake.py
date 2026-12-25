@@ -138,3 +138,26 @@ def handle(p: Profile, r: Begin) -> Json:
                 state="sealed", file=final.name, sha256=r.sha256, length=size, channel=p.channel
             )
         return dict(state="receiving", ticket=ticket, offset=size, channel=p.channel)
+
+
+def read_sealed(p: Profile, r: Begin, offset: int) -> bytes:
+    require(enabled(p) and p.channel == r.channel == os.getenv("YT_SEALED_READ_CHANNEL"))
+    require(0 <= offset < r.length <= 128 * 1024**2 and offset % BULK == 0)
+    require(ROOT.resolve(strict=True) == ROOT and ROOT.samefile(p.media))
+    info = ROOT.stat()
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+    with database(p) as db:
+        require(
+            db.execute(
+                "SELECT 1 FROM intake WHERE sha=? AND length=? AND sealed=1", (r.sha256, r.length)
+            ).fetchone()
+        )
+    with opened(p.media, f"release-{r.sha256}.mp4") as media:
+        meta = os.fstat(media.stream.fileno())
+        require(meta.st_uid == os.geteuid() and stat.S_IMODE(meta.st_mode) == 0o400)
+        require(media.size == r.length and media.digest == r.sha256)
+        for block in media.blocks():
+            if offset < len(block):
+                return block[offset : offset + BULK]
+            offset -= len(block)
+    raise ValueError("Invalid offset")

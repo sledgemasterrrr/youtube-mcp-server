@@ -77,6 +77,39 @@ def test_binary(profile, monkeypatch):
             }
         )
         assert client.post(route, headers=headers, content=last).json() == {"offset": len(raw)}
+        monkeypatch.setenv("YT_SEALED_READ_CHANNEL", p.channel)
+        assert client.get("/private/media-sealed", headers=headers).status_code == 400
+        monkeypatch.delenv("YT_SEALED_READ_CHANNEL")
         result = dispatch(p, "media_finish", {**args, "ticket": ticket})
         assert (p.media / result["file"]).read_bytes() == raw
         assert client.post(route, headers=headers, content=last).status_code == 400
+        read = "/private/media-sealed"
+        h = {
+            k: v
+            for k, v in headers.items()
+            if k not in ("content-type", "x-media-ticket", "x-media-checksum")
+        }
+        assert client.get(read, headers=h).status_code == 404
+        monkeypatch.setenv("YT_SEALED_READ_CHANNEL", p.channel)
+        for key, value in [
+            ("authorization", "bad"),
+            ("x-media-channel", "wrong"),
+            ("x-media-offset", "1"),
+            ("x-media-length", "15"),
+            ("x-media-sha256", "0" * 64),
+            ("origin", "wrong"),
+            ("range", "bytes=0-1"),
+        ]:
+            assert client.get(read, headers={**h, key: value}).status_code >= 400
+        assert client.get(read + "?path=bad", headers=h).status_code == 400
+        for start, data in [(0, first), (len(first), last)]:
+            res = client.get(read, headers={**h, "x-media-offset": str(start)})
+            assert res.status_code == 200 and res.content == data
+            assert res.headers["x-media-checksum"] == hashlib.sha256(data).hexdigest()
+            assert res.headers["x-media-offset"] == str(start)
+            assert res.headers["content-length"] == str(len(data))
+        file = p.media / result["file"]
+        file.chmod(0o600)
+        file.write_bytes(raw[:-1] + b"q")
+        file.chmod(0o400)
+        assert client.get(read, headers=h).status_code == 400
