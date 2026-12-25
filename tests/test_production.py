@@ -1,5 +1,6 @@
 """Exercise private HTTP dispatch with ephemeral signing keys and a mock YouTube endpoint."""
 
+import hashlib
 import json
 import secrets
 
@@ -14,6 +15,30 @@ from youtube_mcp import server, standing
 @pytest.mark.parametrize(
     "fault",
     [
+        *[
+            "device_" + x
+            for x in (
+                "ok",
+                "expired",
+                "other",
+                "inactive",
+                "mutate",
+                "rollback",
+                "downgrade",
+                "origin",
+                "uv",
+                "renew",
+                "signer",
+                "claim",
+                "census",
+                "producer",
+                "revoked",
+                "owner",
+                "wrong_channel",
+                "tamper",
+                "off",
+            )
+        ],
         "ok",
         "b",
         "c",
@@ -196,9 +221,156 @@ def test_production(profile, monkeypatch, fault):
             )
             return resp.json()["result"]
 
+        if fault.startswith("device_"):
+            import cbor2
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import ec
+
+            from youtube_mcp.native_passkey import enc
+
+            original = json.dumps(pins)
+            del pins["signature"]
+            pins["generation"] = 7
+            config = p.secrets / "standing.json"
+            config.write_text(json.dumps(pins))
+            device = ec.generate_private_key(ec.SECP256R1())
+            point = device.public_key().public_numbers()
+            rp = "review.example"
+            credential = dict(
+                id=enc(b"fixture"),
+                rpId=rp,
+                userHandle=enc(b"owner"),
+                counter=0,
+                publicKey=enc(
+                    cbor2.dumps(
+                        {1: 2, 3: -7, -1: 1, -2: point.x.to_bytes(32), -3: point.y.to_bytes(32)}
+                    )
+                ),
+            )
+            enrollment = dict(channel=p.channel, since=pins["since"], passkey=credential)
+            owner_path = p.secrets / "standing-owner.json"
+            owner_path.touch(mode=0o600)
+            owner_path.write_text(json.dumps(enrollment))
+            if fault != "device_off":
+                monkeypatch.setenv("YT_POLICY_CHANNEL", p.channel)
+            clock[0] = policy["start"] - 60
+
+            def rpc(action, **kwargs):
+                res = client.post(
+                    "/mcp",
+                    headers={
+                        "Authorization": "Bearer " + token,
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    json=dict(
+                        jsonrpc="2.0",
+                        method="tools/call",
+                        id=2,
+                        params=dict(
+                            name="standing_policy",
+                            arguments=dict(channel=p.channel, action=action, **kwargs),
+                        ),
+                    ),
+                )
+                return res.json()["result"]
+
+            if fault == "device_off":
+                assert "standing_policy" not in server.catalog(p)
+                assert submit()["isError"]
+                return
+            preview = rpc("preview")["structuredContent"]
+            assert preview["policy"] == policy and preview["policyId"] == pid
+            assert not rpc("status")["structuredContent"]["commissioned"]
+            options = preview["publicKey"]
+            client_data = json.dumps(
+                dict(
+                    type="webauthn.get",
+                    origin="https://" + ("wrong.example" if fault == "device_origin" else rp),
+                    challenge=options["challenge"],
+                )
+            ).encode()
+            auth_data = hashlib.sha256(rp.encode()).digest() + bytes(
+                [1 if fault == "device_uv" else 5, 0, 0, 0, 1]
+            )
+            sig = device.sign(
+                auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256())
+            )
+            assertion = dict(
+                id=credential["id"],
+                rawId=credential["id"],
+                type="public-key",
+                response=dict(
+                    clientDataJSON=enc(client_data),
+                    authenticatorData=enc(auth_data),
+                    signature=enc(sig),
+                ),
+            )
+
+            def activate():
+                return rpc("activate", decision=preview["decision"], owner=assertion)
+
+            if fault == "device_expired":
+                clock[0] += 30
+            if fault == "device_other":
+                rpc("preview")
+            if fault == "device_mutate":
+                config.write_text(json.dumps({**pins, "generation": 8}))
+            if fault == "device_wrong_channel":
+                owner_path.write_text(json.dumps({**enrollment, "channel": "UC" + "z" * 22}))
+            if fault in (
+                "device_wrong_channel",
+                "device_expired",
+                "device_other",
+                "device_mutate",
+                "device_origin",
+                "device_uv",
+            ):
+                assert activate()["isError"] and not calls
+                return
+            if fault != "device_inactive":
+                assert activate()["structuredContent"]["commissioned"]
+                assert activate()["isError"]
+                assert not calls
+            if fault == "device_renew":
+                config.write_text(json.dumps({**pins, "generation": 8}))
+                assert rpc("preview")["isError"]
+                return
+            clock[0] = now
+            if fault == "device_rollback":
+                config.write_text(json.dumps({**pins, "generation": 6}))
+            if fault == "device_downgrade":
+                config.write_text(original)
+            if fault == "device_owner":
+                owner_path.write_text(json.dumps({**enrollment, "since": pins["since"] + 1}))
+            if fault == "device_tamper":
+                config.write_text(json.dumps({**pins, "since": pins["since"] + 1}))
+            if fault == "device_signer":
+                pins["profiles"][p.channel][0] = public(Ed25519PrivateKey.generate())
+                config.write_text(json.dumps(pins))
+            if fault == "device_revoked":
+                server.dispatch(
+                    p,
+                    "stop_standing",
+                    dict(
+                        lease=pid,
+                        signature=sign(
+                            owner, "stop", dict(channel=p.channel, lease=pid, event="stop")
+                        ),
+                    ),
+                )
+            if fault in ("device_claim", "device_census", "device_producer"):
+                proof["signatures"][
+                    {
+                        "device_claim": "claim",
+                        "device_census": "census",
+                        "device_producer": "lease",
+                    }[fault]
+                ] = "0" * 128
+            if fault == "device_ok":
+                assert rpc("status")["structuredContent"]["active"]
         first = submit()
         second = submit()
-        if fault in ("ok", "b", "c", "time", "lost"):
+        if fault in ("ok", "device_ok", "b", "c", "time", "lost"):
             expected = (
                 "check_studio" if fault in ("time", "lost") else "scheduled_processing_unverified"
             )

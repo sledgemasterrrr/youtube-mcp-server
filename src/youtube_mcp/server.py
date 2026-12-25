@@ -26,7 +26,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
-from youtube_mcp import auth, jobs, native_broker, standing
+from youtube_mcp import auth, jobs, native_broker, policy_device, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.tools import adoption, census, editorial, fresh, intake, research, sync
@@ -109,6 +109,11 @@ def catalog(p: Profile) -> ToolMap:
             fresh.Proposal,
             "Plan a NEW upload for automatic PUBLIC release.",
         )
+        if policy_device.enabled(p):
+            entries["standing_policy"] = (
+                policy_device.Request,
+                "Review or authorize the pinned bounded production policy with an owner passkey.",
+            )
         if standing.enabled(p):
             entries["execute_standing"] = (
                 fresh.Delegated,
@@ -144,6 +149,9 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return jobs.status(p, request.job_id)
     if name == "channel_sync":
         return sync.bounded(p)
+    if isinstance(request, policy_device.Request):
+        with p.exclusive():
+            return policy_device.dispatch(p, request)
     if isinstance(request, standing.Stop):
         return standing.stop(p, request)
     if isinstance(request, intake.Begin):
@@ -209,6 +217,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "execute_fresh",
                         "execute_standing",
                         "stop_standing",
+                        "standing_policy",
                     },
                     destructiveHint=name
                     in {
@@ -217,6 +226,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "execute_fresh",
                         "execute_standing",
                         "stop_standing",
+                        "standing_policy",
                     },
                     openWorldHint=True,
                 ),

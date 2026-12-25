@@ -113,3 +113,68 @@ producer adapter and trusted D1 reservation and census issuers.
 The tests exercise the private MCP handler and synthetic provider. Real
 producer admission, signer provisioning, dashboard adapter, full census,
 transfer timing and provider behavior need separate qualification.
+
+## One WebAuthn approval per production policy
+
+This alternative to the offline Ed25519 policy signature only applies to
+new production. Existing fixed batches, native edits, private qualification
+and manual approvals cannot use it. No owner assertion is sent with a video.
+Approval covers exactly one channel and one bounded grant. A changed policy,
+key rotation or renewal requires a new review. No automatic renewal.
+
+### Protected setup
+
+* Keep the existing stage profile and its original persistent ledger. Use
+  the exact channel switches above plus YT_POLICY_CHANNEL for that stage.
+  Disable all conflicting standing policies before migration. Copy only
+  channel, since and passkey from the independently verified public owner
+  enrollment into standing-owner.json on the protected stage secrets mount
+  (runtime UID, single link, mode 0600). Verify the fingerprint independently.
+  Only reuse the credential on its exact enrolled HTTPS origin. Never
+  transfer a management grant, bearer, authenticator secret or signing key.
+  The assertion counter is maintained in this stage ledger. Independent
+  deployments do not share counter updates.
+* Use standing.json as in unattended mode, replacing signature with generation
+  (strictly increasing positive safe integer). Keep active equal to the
+  policy digest and set since no later than now. Choose a future policy
+  start with enough time for device review. Keep all three profiles and
+  unique keys. The selected first Ed25519 pin is for stop_standing only in
+  this mode. The production, claim and census services still sign every job.
+  Continue to enforce cross-profile inventory, held media and queue checks.
+* The first successful device approval locks this stage ledger to the device
+  path. Old signatures and restoring an older configuration cannot reactivate
+  earlier grants. Only the highest approved generation can run. A replacement
+  must start after the prior window or follow its signed stop. Commissioning
+  the successor retires the old generation immediately. Do not restore or
+  replace the ledger. A host attacker rolling back both files and database
+  is outside this protection. Preserve independent audit history and enforce
+  the latest generation at the dashboard too.
+
+### Dashboard RPC
+
+Use the stage private MCP client, never the management broker. Allowlist
+standing_policy with exactly the following argument shapes. Require an
+authenticated owner session, CSRF protection and an independently trusted
+top-level review UI. Fail closed if the origin or any expected pin differs.
+
+1. Send {channel, action: "preview"}. The result includes channel, purpose
+   commission-new-production-webauthn-v1, policy, policyId, generation,
+   fingerprints (producer, claim, census, stop as SHA-256 hex of raw keys),
+   enrollment and pins (canonical config digests), decision, publicKey and
+   expires (Unix seconds). Independently compare policyId with digest(policy)
+   and decision with the canonical digest of these fields excluding decision,
+   publicKey and expires. Display the exact channel, automatic PUBLIC release
+   effect, time window, caps, horizon, audience, category, exclusion set,
+   signer fingerprints and stop limitations. Refuse opaque or altered terms.
+2. On explicit confirmation use the NATIVE_PASSKEY.md browser ceremony on
+   that exact preview. Send {channel, action: "activate", decision, owner}
+   where owner is exactly {id, rawId, type, response}. Never log assertions.
+   The challenge expires in at most 30 seconds, before the grant starts.
+   Concurrent previews replace each other. The publisher checks user presence,
+   verification, RP, origin, credential, decision and nonce. It consumes
+   the challenge and commits the policy receipt in one SQLite transaction.
+3. On success or lost response request {channel, action: "status"}. Match
+   channel, decision, policyId and generation. Require commissioned true,
+   stopped false and active true before dispatch. Pending start is inactive.
+   A failed or uncertain check blocks dispatch. No Google access occurs during
+   policy commissioning. The execute_standing envelope remains unchanged.

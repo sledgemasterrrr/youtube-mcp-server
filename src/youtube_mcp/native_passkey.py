@@ -42,7 +42,14 @@ def validate(config: Json) -> None:
     require(type(key["counter"]) is int and 0 <= key["counter"] < 2**32)
 
 
-def issue(p: Profile, config: Json, decision: str, expires: int) -> Json:
+def issue(
+    p: Profile,
+    config: Json,
+    decision: str,
+    expires: int,
+    *,
+    purpose: str = "approve-native-public-webauthn-v1",
+) -> Json:
     if "passkey" not in config:
         return {}
     key = config["passkey"]
@@ -50,7 +57,7 @@ def issue(p: Profile, config: Json, decision: str, expires: int) -> Json:
     require(issued < expires <= issued + 30)
     challenge = standing.digest(
         dict(
-            purpose="approve-native-public-webauthn-v1",
+            purpose=purpose,
             decision=decision,
             channel=p.channel,
             enrollment=standing.digest(config),

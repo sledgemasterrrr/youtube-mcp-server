@@ -158,23 +158,10 @@ def stop(p: Profile, request: Stop) -> Json:
     return {"stopped": request.lease}
 
 
-def production_role(
-    p: Profile,
-    plan: Json,
-    proof: Proof,
-    created: int,
-    db: sqlite3.Connection,
-    pins: Json,
-    keys: dict[str, list[bytes]],
-) -> str:
-    """Authorize a single new production job under an independently pinned owner mandate."""
-    check(os.getenv("YT_PRODUCTION_CHANNEL") == p.channel)
-    check(os.getenv("YT_INTAKE_CHANNEL") == p.channel)
-    check(set(pins) == {"profiles", "active", "since", "policy", "signature"})
+def policy_bounds(p: Profile, pins: Json, keys: dict[str, list[bytes]]) -> None:
     policy = pins["policy"]
     pid = digest(policy)
     check(pins["active"] == pid and type(pins["since"]) is int)
-    verify(keys[p.channel][0], "production-policy", policy, bytes.fromhex(pins["signature"]))
     check(
         set(policy)
         == set(
@@ -195,6 +182,43 @@ def production_role(
     )
     check(all(type(v) is int for v in (start, end, limit, daily, horizon)))
     check(1 <= daily <= 3 and daily <= limit <= 90 and 3600 < horizon <= 604800)
+    check(pins["since"] <= start < end <= start + 90 * 86400)
+    check(
+        type(policy["made_for_kids"]) is bool
+        and re.fullmatch("[1-9][0-9]{0,2}", policy["category"])
+    )
+    check(
+        type(policy["excluded"]) is list
+        and all(re.fullmatch("[a-f0-9]{64}", x) for x in policy["excluded"])
+    )
+
+
+def production_role(
+    p: Profile,
+    plan: Json,
+    proof: Proof,
+    created: int,
+    db: sqlite3.Connection,
+    pins: Json,
+    keys: dict[str, list[bytes]],
+) -> str:
+    """Authorize a single new production job under an independently pinned owner mandate."""
+    check(os.getenv("YT_PRODUCTION_CHANNEL") == p.channel)
+    check(os.getenv("YT_INTAKE_CHANNEL") == p.channel)
+    policy_bounds(p, pins, keys)
+    policy = pins["policy"]
+    pid = digest(policy)
+    if "generation" in pins:
+        from youtube_mcp.policy_device import authorized
+
+        authorized(p, pins, db)
+    else:
+        check(set(pins) == {"profiles", "active", "since", "policy", "signature"})
+        verify(keys[p.channel][0], "production-policy", policy, bytes.fromhex(pins["signature"]))
+    signer = bytes.fromhex(policy["signer"])
+    start, end, limit, daily, horizon = (
+        policy[k] for k in ("start", "end", "limit", "daily", "horizon")
+    )
     lease = proof.lease
     now = int(time.time())
     check(
@@ -256,6 +280,11 @@ def guard(
     pins = json.loads(secret(p.secrets / "standing.json"))
     check(set(proof.signatures) == {"lease", "claim", "census"})
     keys = {ch: [bytes.fromhex(k) for k in group] for ch, group in pins["profiles"].items()}
+    if (
+        "generation" not in pins
+        and db.execute("SELECT 1 FROM sqlite_master WHERE name='policy_decisions'").fetchone()
+    ):
+        check(not db.execute("SELECT 1 FROM policy_decisions").fetchone())
     role = "lease"
     if "policy" in pins:
         role = production_role(p, plan, proof, created, db, pins, keys)
