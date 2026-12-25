@@ -39,6 +39,18 @@ ToolMap = dict[str, tuple[type[pub.Input], str]]
 def catalog(p: Profile) -> ToolMap:
     if isinstance(p, native_broker.Broker):
         require(native_broker.enabled(p))
+        if os.getenv("YT_NATIVE_STATUS_CHANNEL"):
+            require(
+                os.getenv("YT_NATIVE_STATUS_CHANNEL") == p.channel
+                and not os.getenv("YT_NATIVE_FIXTURE")
+                and not os.getenv("YT_NATIVE_EXECUTE")
+            )
+            return {
+                "native_status_schedule": (
+                    native_broker.Request,
+                    "Review, submit or check a pinned status-only schedule.",
+                )
+            }
         return {
             "native_schedule": (
                 native_broker.Request,
@@ -146,6 +158,10 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
     if isinstance(p, native_broker.Broker):
         if not isinstance(request, native_broker.Request):
             raise Refused("Broker operation required")
+        if name == "native_status_schedule":
+            from youtube_mcp import native_status
+
+            return native_status.dispatch(p, request)
         return native_broker.dispatch(p, request)
     if isinstance(request, editorial.Brief):
         return editorial.package(request)
@@ -227,6 +243,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "preview_upload",
                         "preview_schedule",
                         "native_schedule",
+                        "native_status_schedule",
                         "execute_approved",
                         "preview_fresh",
                         "media_begin",
@@ -241,6 +258,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                     destructiveHint=name
                     in {
                         "native_schedule",
+                        "native_status_schedule",
                         "execute_approved",
                         "execute_fresh",
                         "finish_fresh_thumbnail",

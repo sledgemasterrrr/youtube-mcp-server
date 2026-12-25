@@ -67,6 +67,25 @@ from youtube_mcp.tools import adopt_schedule as a
                 "legacy",
             )
         ],
+        *[
+            "broker_pk_status_" + f
+            for f in (
+                "new",
+                "move",
+                "etag",
+                "domain",
+                "qualification",
+                "off",
+                "occupied",
+                "disclosure",
+                "lost",
+                "stale",
+                "drift",
+                "slot",
+                "no_owner",
+                "unsafe",
+            )
+        ],
         "broker_old",
         "broker_wrong",
         "broker_tamper",
@@ -81,6 +100,8 @@ from youtube_mcp.tools import adopt_schedule as a
 )
 def test_once(profile, monkeypatch, tmp_path, fault):
     p, pin, item = fixture(profile)
+    special = fault.startswith("broker_pk_status_")
+    variant = fault.removeprefix("broker_pk_status_")
     video = pin.video
     setting = fault in ("set_true", "set_false", "wrong_echo", "no_echo", "broker_pk_ok")
     synthetic = fault in ("set_true", "broker_pk_ok")
@@ -206,6 +227,19 @@ def test_once(profile, monkeypatch, tmp_path, fault):
             and req.headers["If-Match"] == pin.etag
             and json.loads(req.content) == body
         )
+        if special:
+            assert req.url.params["part"] == "status" and "snippet" not in body
+            assert "containsSyntheticMedia" not in body["status"]
+            writes.append(1)
+            if variant == "lost":
+                raise httpx.ReadTimeout("fixture")
+            if variant == "stale":
+                return httpx.Response(412)
+            item["etag"] = "updated"
+            item["status"].update(body["status"])
+            if variant == "drift":
+                item["snippet"]["title"] = "edited"
+            return httpx.Response(200, json={k: item[k] for k in ("etag", "id", "status")})
         writes.append(1)
         if fault in ("lost", "broker_lost"):
             raise httpx.ReadTimeout("fixture")
@@ -256,9 +290,45 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         monkeypatch.setattr(a, "schedule", simulated)
         monkeypatch.setattr(a, "confirm", lambda *_: pytest.fail("Unexpected terminal path"))
 
+        tool = "native_schedule"
+        if special:
+            from youtube_mcp import native_status
+
+            tool = "native_status_schedule"
+            assert tool not in server.catalog(b)
+            monkeypatch.delenv("YT_NATIVE_EXECUTE")
+            monkeypatch.setenv("YT_NATIVE_STATUS_CHANNEL", p.channel)
+            if variant != "off":
+                monkeypatch.setenv("YT_NATIVE_STATUS_EXECUTE", "one-existing-status")
+            assert list(server.catalog(b)) == [tool]
+            origin = "2030-12-01T00:00:00Z" if variant == "move" else None
+            if origin or variant == "occupied":
+                item["status"]["publishAt"] = "2030-12-01T00:00:00Z"
+            body.pop("snippet")
+            status_pin = {k: v for k, v in proof.items() if k not in ("metadata", "sha256")}
+            status_pin.update(
+                purpose=native_status.PURPOSE, production=True, unscheduled=origin is None
+            )
+            status_pin["from"] = origin
+            records["status.json"] = status_pin
+            if variant == "disclosure":
+                status_pin["disclosure"] = {
+                    **status_pin["disclosure"],
+                    "mode": "set",
+                    "source": "owner_decision",
+                }
+            if variant == "unsafe":
+                item["snippet"]["title"] = "PRIVATE TEST"
+            dispatch = native_status.dispatch
+            monkeypatch.setattr(
+                native_status,
+                "dispatch",
+                lambda p, r: dispatch(p, r, transport=httpx.MockTransport(send)),
+            )
+
         def call(action, **kwargs):
             return server.dispatch(
-                b, "native_schedule", dict(channel=p.channel, video=video, action=action, **kwargs)
+                b, tool, dict(channel=p.channel, video=video, action=action, **kwargs)
             )
 
         pk = fault.startswith("broker_pk_")
@@ -286,6 +356,11 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                     )
                 ),
             )
+        if variant in ("disclosure", "occupied", "unsafe") and special:
+            with pytest.raises(Refused):
+                call("preview")
+            assert not writes
+            return
         preview = call("preview")
         decision = preview["decision"]
         assert preview["body"] == body and not writes
@@ -310,10 +385,14 @@ def test_once(profile, monkeypatch, tmp_path, fault):
             ),
         )
         res = sign(
-            "native-reservation",
+            "native-status-reservation"
+            if special and variant != "domain"
+            else "native-reservation",
             owner if fault == "broker_queue" else key,
             dict(
-                state="native_exclusive_clear_v1",
+                state="native_status_exclusive_clear_v1"
+                if special
+                else "native_exclusive_clear_v1",
                 decision=decision,
                 id=decision,
                 checked=1900000000,
@@ -367,6 +446,15 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 )
             if case == "replaced":
                 assert call("preview")["publicKey"]["challenge"] != opts["challenge"]
+        if special:
+            if variant == "etag":
+                item["etag"] = "changed"
+            if variant == "slot":
+                records["status.json"]["target"] = "2031-01-02T00:00:00Z"
+            if variant == "qualification":
+                records["enrollment.json"]["conditional_qualified"] = False
+            if variant == "no_owner":
+                approval = None
         if fault == "broker_proof_change":
             proof["disclosure"]["evidence"] = "4" * 64
         if fault == "broker_tamper":
@@ -386,7 +474,7 @@ def test_once(profile, monkeypatch, tmp_path, fault):
                 reservation=res,
             )
 
-        if fault in ("broker", "broker_pk_ok"):
+        if fault in ("broker", "broker_pk_ok") or special and variant in ("new", "move"):
             receipt = submit()
             assert receipt["state"] == "verified" and receipt == call("receipt", decision=decision)
         else:
@@ -395,7 +483,11 @@ def test_once(profile, monkeypatch, tmp_path, fault):
         if writes:
             with pytest.raises(Refused):
                 submit()
-        assert len(writes) == int(fault in ("broker", "broker_lost", "broker_pk_ok"))
+        assert len(writes) == int(
+            fault in ("broker", "broker_lost", "broker_pk_ok")
+            or special
+            and variant in ("new", "move", "lost", "stale", "drift")
+        )
         return
 
     def execute():
