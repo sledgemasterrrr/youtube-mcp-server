@@ -20,6 +20,12 @@ from youtube_mcp.native_passkey import enc
     "case",
     [
         "ok",
+        "card",
+        "silent",
+        "suffix",
+        "arbitrary",
+        "mismatch",
+        "unpinned",
         "ignored",
         "redirect",
         "lost",
@@ -115,6 +121,24 @@ def test_conflict_only(profile, monkeypatch, case):
     def call(action, **kw):
         return nb.dispatch(b, nb.Request(action=action, video=pin.video, channel=p.channel, **kw))
 
+    if case in ("card", "silent", "suffix", "arbitrary", "mismatch", "unpinned"):
+        title = "PRIVATE TEST - Example publisher verification"
+        if case in ("silent", "suffix"):
+            title = "Private silent test pattern " + ("ZZ" if case == "suffix" else chr(90))
+        if case == "arbitrary":
+            title = "PRIVATE TEST - Latest episode"
+        row["snippet"]["title"] = title
+        with httpx.Client(transport=httpx.MockTransport(send)) as http, pytest.raises(Refused):
+            f.q._owned(b, proof, http)
+        if case != "unpinned":
+            proof["title"] = title
+        if case == "mismatch":
+            proof["title"] = "PRIVATE TEST - Other publisher verification"
+        if case not in ("card", "silent"):
+            with pytest.raises(Refused):
+                call("fixture_preview")
+            assert not writes
+            return
     if case in ("wrong", "scheduled", "public", "title", "disabled", "unprocessed"):
         if case == "wrong":
             proof["video"] = "x" * 11
@@ -131,6 +155,7 @@ def test_conflict_only(profile, monkeypatch, case):
         assert not writes
         return
     preview = call("fixture_preview")
+    assert preview["plan"]["title"] == row["snippet"]["title"]
     client = json.dumps(
         dict(
             type="webauthn.get", origin="https://" + rp, challenge=preview["publicKey"]["challenge"]
@@ -162,11 +187,12 @@ def test_conflict_only(profile, monkeypatch, case):
             owner=None if case == "missing" else owner,
         )
 
-    if case == "ok":
+    if case in ("ok", "card", "silent"):
         assert submit()["state"] == "rejected_unchanged"
     else:
         with pytest.raises((Refused, httpx.ReadTimeout)):
             submit()
     with pytest.raises(Refused):
         submit()
-    assert len(writes) == int(case in ("ok", "changed", "lost", "ignored", "redirect"))
+    expected = case in ("ok", "card", "silent", "changed", "lost", "ignored", "redirect")
+    assert len(writes) == int(expected)
