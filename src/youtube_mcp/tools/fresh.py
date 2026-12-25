@@ -6,11 +6,12 @@ import time
 from datetime import datetime
 from typing import Literal
 
+import httpx
 from pydantic import Field
 
 from youtube_mcp import jobs, standing
 from youtube_mcp.api import Json, YouTube
-from youtube_mcp.config import Profile, require
+from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.media import opened
 from youtube_mcp.tools.publishing import Input, Job, Upload, budget, future
 from youtube_mcp.utils.quota import quota
@@ -73,6 +74,49 @@ def verify_status(status: Json, spec: Upload, target: str) -> None:
     require(status["selfDeclaredMadeForKids"] is spec.made_for_kids)
 
 
+def verify_owned(resource: Json, spec: Upload, target: str) -> Json:
+    actual = resource["snippet"]
+    require(isinstance(actual, dict))
+    # YouTube omits the empty tags array. All other requested metadata is exact.
+    require(
+        all(
+            actual.get(k, [] if k == "tags" else None) == value
+            for k, value in spec.metadata()["snippet"].items()
+        )
+    )
+    live: Json = resource["status"]
+    verify_status(live, spec, target)
+    require(live["uploadStatus"] in {"uploaded", "processed"})
+    return live
+
+
+def reconcile(api: YouTube, job: str) -> Json:
+    """Confirm only a known upload's schedule; videos.list cannot verify disclosure."""
+    p = api.profile
+    row = jobs.status(p, job)
+    plan = row["plan"]
+    video_id = row["video_id"]
+    if (
+        plan["action"] != "fresh"
+        or row["state"] not in {"check_studio", "scheduled_processing_unverified"}
+        or not video_id
+    ):
+        return row
+    try:
+        target = plan["publish_at"]
+        require(datetime.fromisoformat(target).timestamp() > time.time())
+        require(plan["privacy"] == "private")
+        spec = Upload.model_validate(plan["metadata"])
+        live = verify_owned(api.owned(video_id), spec, target)
+        if live["uploadStatus"] != "processed":
+            return row
+    except (Refused, httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+        return row
+    # No new Google write, approval, attempt, or retry; the original claim stays fenced.
+    jobs.progress(p, job, video_id, "scheduled_processed")
+    return jobs.status(p, job)
+
+
 def execute(api: YouTube, request: Execute) -> Json:
     p, job = api.profile, request.job_id
     require(p.fresh_enabled and request.channel == p.channel)
@@ -129,14 +173,7 @@ def execute(api: YouTube, request: Execute) -> Json:
         require(uploaded["snippet"]["channelId"] == p.channel)
         verify_status(uploaded["status"], spec, target)
         require(uploaded["status"]["containsSyntheticMedia"] is spec.synthetic_media)
-        owned = api.owned(video_id)
-        # Absent fields (even empty tags) are unverifiable. Preserve exact order and text.
-        actual = owned["snippet"]
-        require(isinstance(actual, dict))
-        require(all(actual.get(k) == value for k, value in spec.metadata()["snippet"].items()))
-        live = owned["status"]
-        verify_status(live, spec, target)
-        require(live["uploadStatus"] in {"uploaded", "processed"})
+        live = verify_owned(api.owned(video_id), spec, target)
         if proof is None:
             guard()
         result = (

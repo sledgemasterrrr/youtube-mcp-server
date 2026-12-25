@@ -68,6 +68,8 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=F
             synthetic_media=True,
         ),
     )
+    if failure in {"empty_tags", "reconcile", "reconcile_mismatch"}:
+        args["upload"]["tags"] = []
     if legacy:
         args.update(notify_subscribers=True, legacy_handoff_digest="a" * 64)
     row = server.dispatch(p, "preview_fresh", args)
@@ -130,7 +132,7 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=F
                 status.pop("publishAt")
             if failure == "echo_owner":
                 item["snippet"]["channelId"] = "wrong"
-            if failure != "disclosure":
+            if failure not in {"disclosure", "reconcile", "reconcile_mismatch"}:
                 status["containsSyntheticMedia"] = True
             return httpx.Response(201, json=item)
         snippet = item["snippet"]
@@ -147,7 +149,11 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=F
             snippet[key] = ["ice", "snow"] if key == "tags" else "edited"
         if failure == "time":
             status["publishAt"] = "2020-01-01T00:00:00Z"
-        if failure == "processed":
+        if failure in {"empty_tags", "reconcile", "reconcile_mismatch"}:
+            snippet.pop("tags")
+        if failure == "reconcile_mismatch":
+            snippet["description"] = "changed"
+        if failure in {"processed", "empty_tags", "reconcile", "reconcile_mismatch"}:
             status["uploadStatus"] = "processed"
         return httpx.Response(200, json={"items": [item]})
 
@@ -324,3 +330,30 @@ def test_legacy_notifications(profile, monkeypatch):
     assert fresh.execute(api, r)["state"] == "scheduled_processing_unverified"
     fresh.execute(api, r)
     assert calls.count("POST") == 1
+
+
+def test_empty_tags_omitted(profile, monkeypatch):
+    p, api, r, _, calls, _ = case(profile, monkeypatch, failure="empty_tags")
+    jobs.approve(p, r.job_id)
+    assert fresh.execute(api, r)["state"] == "scheduled_processed"
+    assert calls.count("POST") == calls.count("PUT") == 1
+
+
+@pytest.mark.parametrize("failure", ["reconcile", "reconcile_mismatch", "lost", "disclosure"])
+def test_status_reconciles_known_processed_only(profile, monkeypatch, failure):
+    p, api, r, _, calls, clock = case(profile, monkeypatch, failure=failure)
+    jobs.approve(p, r.job_id)
+    with pytest.raises((Refused, KeyError, httpx.ReadTimeout)):
+        fresh.execute(api, r)
+    # Approval may expire after submission. No disclosure is independently read back.
+    clock[0] += 901
+    monkeypatch.setattr(server, "YouTube", lambda *_: api)
+    before = list(calls)
+    result = server.dispatch(p, "job_status", {"job_id": r.job_id})
+    assert result["state"] == ("scheduled_processed" if failure == "reconcile" else "check_studio")
+    assert (result["video_id"] is None) == (failure == "lost")
+    assert calls.count("POST") == calls.count("PUT") == 1
+    assert all(method == "GET" for method in calls[len(before) :])
+    assert jobs.status(p, r.job_id) == result
+    assert server.dispatch(p, "job_status", {"job_id": r.job_id})["state"] == result["state"]
+    assert calls.count("POST") == calls.count("PUT") == 1
