@@ -51,9 +51,10 @@ def plan(pin: Json, row: Json) -> Json:
         future(source)
         require(pin["unscheduled"] is False and source == prior["publishAt"] and source != target)
     proof = disclosure(pin, row)
-    require(proof["mode"] == "preserve")
     status = {k: prior[k] for k in q.FIELDS}
     status["publishAt"] = target
+    if proof["mode"] == "set":
+        status["containsSyntheticMedia"] = proof["value"]
     return {
         **{k: pin[k] for k in ("purpose", "channel", "video", "from", "target")},
         "etag": row["etag"],
@@ -218,8 +219,12 @@ def dispatch(
         for result in (echo, after):
             require(result["id"] == r.video)
             observed = result["status"].copy()
-            if "containsSyntheticMedia" in observed:
-                require(observed.pop("containsSyntheticMedia") is exact["disclosure"]["value"])
+            if "containsSyntheticMedia" in observed or (
+                result is echo and exact["disclosure"]["mode"] == "set"
+            ):
+                require(
+                    observed.pop("containsSyntheticMedia", None) is exact["disclosure"]["value"]
+                )
             require(canonical(observed) == canonical(expected))
         with closing(_ledger(p)) as db, db:
             require(
