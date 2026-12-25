@@ -350,12 +350,10 @@ def test_status_reconciles_known_processed_only(profile, monkeypatch, failure):
     monkeypatch.setattr(server, "YouTube", lambda *_: api)
     before = list(calls)
     result = server.dispatch(p, "job_status", {"job_id": r.job_id})
-    assert result["state"] == (
-        "scheduled_processed" if failure == "reconcile" else "check_studio"
-    )
+    assert result["state"] == ("scheduled_processed" if failure == "reconcile" else "check_studio")
     assert (result["video_id"] is None) == (failure == "lost")
     assert calls.count("POST") == calls.count("PUT") == 1
-    assert all(method == "GET" for method in calls[len(before):])
+    assert all(method == "GET" for method in calls[len(before) :])
     assert jobs.status(p, r.job_id) == result
     assert server.dispatch(p, "job_status", {"job_id": r.job_id})["state"] == result["state"]
     assert calls.count("POST") == calls.count("PUT") == 1
