@@ -444,3 +444,17 @@ def test_thumbnail_hash_must_still_match(profile, monkeypatch, changed_after_upl
             fresh.execute(api, r)
     assert calls.count("POST") == calls.count("PUT") == int(changed_after_upload)
     assert "thumbnail_sha256" not in jobs.status(p, r.job_id)
+
+
+def test_thumbnail_preview_requires_content_address(profile, monkeypatch):
+    p, _, _, args, calls, _ = case(profile, monkeypatch, thumbnail=True)
+    (p.media / "arbitrary.jpg").write_bytes(IMAGE)
+    args["upload"]["thumbnail"] = "arbitrary.jpg"
+    with pytest.raises(Refused):
+        server.dispatch(p, "preview_fresh", args)
+    name = f"thumbnail-{'a' * 64}.jpg"
+    (p.media / name).write_bytes(IMAGE)
+    args["upload"]["thumbnail"] = name
+    with pytest.raises(Refused):
+        server.dispatch(p, "preview_fresh", args)
+    assert calls == []
