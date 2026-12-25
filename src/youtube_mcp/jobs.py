@@ -69,8 +69,8 @@ def status(p: Profile, job: str) -> Json:
     thumbnail = plan.get("metadata", {}).get("thumbnail")
     if plan["action"] == "fresh" and row["state"] == "scheduled_processed" and thumbnail:
         match = re.fullmatch(r"thumbnail-([0-9a-f]{64})\.(jpg|png)", thumbnail)
-        require(match is not None)
-        assert match is not None
+        if match is None:
+            raise Refused("Invalid persisted thumbnail address")
         result["thumbnail_sha256"] = match.group(1)
     return result
 
