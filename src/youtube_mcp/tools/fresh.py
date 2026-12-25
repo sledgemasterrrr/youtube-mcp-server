@@ -1,4 +1,4 @@
-"""Opt-in, one-shot scheduled insert. Never updates an existing video."""
+"""Opt-in, one-shot scheduled insert and its exact optional thumbnail."""
 
 import os
 import re
@@ -37,11 +37,28 @@ class Delegated(Execute):
     proof: standing.Proof
 
 
+def thumbnail_digest(spec: Upload) -> str | None:
+    if spec.thumbnail is None:
+        return None
+    match = re.fullmatch(r"thumbnail-([0-9a-f]{64})\.(jpg|png)", spec.thumbnail)
+    if match is None:
+        raise Refused("Use a content-addressed thumbnail filename")
+    return match.group(1)
+
+
+def check_thumbnail(p: Profile, spec: Upload) -> None:
+    if spec.thumbnail is not None:
+        digest = thumbnail_digest(spec)
+        with opened(p.media, spec.thumbnail, image=True) as image:
+            require(image.digest == digest, "Thumbnail changed")
+
+
 def preview(p: Profile, request: Proposal) -> Json:
     require(p.fresh_enabled and request.channel == p.channel)
     require(request.notify_subscribers == (request.legacy_handoff_digest is not None))
     spec = request.upload
-    require(spec.thumbnail is None and spec.file == f"release-{request.sha256}.mp4")
+    require(spec.file == f"release-{request.sha256}.mp4")
+    check_thumbnail(p, spec)
     require(not re.search(r"\b(test|fixture|smoke|dummy)\b", spec.title, re.I))
     target = future(request.publish_at)
     require(target == request.publish_at, "Use exact UTC seconds with Z")
@@ -107,6 +124,9 @@ def reconcile(api: YouTube, job: str) -> Json:
         require(datetime.fromisoformat(target).timestamp() > time.time())
         require(plan["privacy"] == "private")
         spec = Upload.model_validate(plan["metadata"])
+        if spec.thumbnail is not None:
+            # Thumbnail completion is a separate explicit operation, never a status write.
+            return row
         live = verify_owned(api.owned(video_id), spec, target)
         if live["uploadStatus"] != "processed":
             return row
@@ -114,6 +134,49 @@ def reconcile(api: YouTube, job: str) -> Json:
         return row
     # No new Google write, approval, attempt, or retry; the original claim stays fenced.
     jobs.progress(p, job, video_id, "scheduled_processed")
+    return jobs.status(p, job)
+
+
+def finish_thumbnail(api: YouTube, job: str) -> Json:
+    """Apply only the exact thumbnail already bound to a submitted fresh job."""
+    p = api.profile
+    row = jobs.status(p, job)
+    plan = row["plan"]
+    video_id = row["video_id"]
+    require(
+        p.mode == "stage"
+        and plan["action"] == "fresh"
+        and plan["intent"] == "NEW_PRODUCTION_PUBLIC_RELEASE"
+        and plan["privacy"] == "private"
+        and video_id
+    )
+    spec = Upload.model_validate(plan["metadata"])
+    digest = thumbnail_digest(spec)
+    if spec.thumbnail is None or digest is None:
+        raise Refused("Approved thumbnail required")
+    if row["state"] == "scheduled_processed":
+        return row
+    require(row["state"] in {"check_studio", "scheduled_processing_unverified"})
+    if jobs.thumbnail_attempted(p, job):
+        # A lost response must not cause another image write or video upload.
+        return row
+    target = plan["publish_at"]
+    require(datetime.fromisoformat(target).timestamp() > time.time())
+    with opened(p.media, spec.thumbnail, image=True) as image:
+        require(image.digest == digest, "Thumbnail changed")
+        resource = api.owned(video_id, processing_details=True)
+        live = verify_owned(resource, spec, target)
+        processing = resource.get("processingDetails")
+        if (
+            live["uploadStatus"] != "processed"
+            or not isinstance(processing, dict)
+            or processing.get("processingStatus") != "succeeded"
+        ):
+            return row
+        budget(p, 50)
+        jobs.claim_thumbnail(p, job, video_id, digest)
+        api.thumbnail(video_id, image)
+        jobs.progress(p, job, video_id, "scheduled_processed")
     return jobs.status(p, job)
 
 
@@ -147,14 +210,11 @@ def execute(api: YouTube, request: Execute) -> Json:
             standing.guard(p, plan, proof, created)
 
     guard()
+    check_thumbnail(p, spec)
     with opened(p.media, spec.file) as video:
-        require(
-            video.digest == plan["video_sha256"]
-            and spec.file == f"release-{video.digest}.mp4"
-            and spec.thumbnail is None
-        )
+        require(video.digest == plan["video_sha256"] and spec.file == f"release-{video.digest}.mp4")
         api.verify()
-        budget(p, 8)
+        budget(p, 60 if spec.thumbnail else 8)
         quota(p, "videos.insert")
         metadata = spec.metadata()
         metadata["status"]["publishAt"] = target
@@ -178,7 +238,7 @@ def execute(api: YouTube, request: Execute) -> Json:
             guard()
         result = (
             "scheduled_processed"
-            if live["uploadStatus"] == "processed"
+            if live["uploadStatus"] == "processed" and spec.thumbnail is None
             else "scheduled_processing_unverified"
         )
         jobs.progress(p, job, video_id, result)

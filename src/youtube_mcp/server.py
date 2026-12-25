@@ -93,6 +93,11 @@ def catalog(p: Profile) -> ToolMap:
                 ),
             }
         )
+    if p.mode == "stage":
+        entries["finish_fresh_thumbnail"] = (
+            pub.Job,
+            "Apply the signed content-addressed image to its known processed scheduled upload once.",
+        )
     if census.enabled(p):
         entries["channel_census"] = (
             census.Request,
@@ -189,6 +194,8 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
             return fresh.preview(p, request)
         if isinstance(request, fresh.Execute):
             return fresh.execute(api, request)
+        if isinstance(request, pub.Job) and name == "finish_fresh_thumbnail":
+            return fresh.finish_thumbnail(api, request.job_id)
         if isinstance(request, pub.Upload):
             return pub.preview_upload(p, request)
         if isinstance(request, pub.Job):
@@ -226,6 +233,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "media_chunk",
                         "media_finish",
                         "execute_fresh",
+                        "finish_fresh_thumbnail",
                         "execute_standing",
                         "stop_standing",
                         "standing_policy",
@@ -235,6 +243,7 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "native_schedule",
                         "execute_approved",
                         "execute_fresh",
+                        "finish_fresh_thumbnail",
                         "execute_standing",
                         "stop_standing",
                         "standing_policy",

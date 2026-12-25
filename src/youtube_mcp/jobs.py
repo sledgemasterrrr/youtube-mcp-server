@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime
@@ -57,13 +58,21 @@ def record(p: Profile, job: str) -> sqlite3.Row:
 
 def status(p: Profile, job: str) -> Json:
     row = record(p, job)
-    return {
+    plan: Json = json.loads(row["plan"])
+    result: Json = {
         "job_id": job,
-        "plan": json.loads(row["plan"]),
+        "plan": plan,
         "state": row["state"],
         "video_id": row["video"],
         "expires_unix": row["expires"],
     }
+    thumbnail = plan.get("metadata", {}).get("thumbnail")
+    if plan["action"] == "fresh" and row["state"] == "scheduled_processed" and thumbnail:
+        match = re.fullmatch(r"thumbnail-([0-9a-f]{64})\.(jpg|png)", thumbnail)
+        if match is None:
+            raise Refused("Invalid persisted thumbnail address")
+        result["thumbnail_sha256"] = match.group(1)
+    return result
 
 
 def approve(p: Profile, job: str) -> None:
@@ -108,6 +117,22 @@ def claim(p: Profile, job: str, key: str, slot: str | None = None) -> None:
             require(result.rowcount == 1, "Missing or expired approval")
     except sqlite3.IntegrityError:
         raise Refused("Already attempted this media or schedule, check Studio") from None
+
+
+def thumbnail_attempted(p: Profile, job: str) -> bool:
+    with database(p) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS fresh_thumbnail_attempts(
+                    job TEXT PRIMARY KEY, video TEXT NOT NULL, sha256 TEXT NOT NULL)""")
+        row = db.execute("SELECT 1 FROM fresh_thumbnail_attempts WHERE job=?", (job,)).fetchone()
+        return row is not None
+
+
+def claim_thumbnail(p: Profile, job: str, video: str, digest: str) -> None:
+    with database(p) as db:
+        changed = db.execute(
+            "INSERT OR IGNORE INTO fresh_thumbnail_attempts VALUES (?,?,?)", (job, video, digest)
+        )
+        require(changed.rowcount == 1, "Thumbnail already attempted; check Studio")
 
 
 def progress(p: Profile, job: str, video: str, state: str) -> None:

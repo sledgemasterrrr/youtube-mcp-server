@@ -63,10 +63,11 @@ class YouTube:
             "Channel identity mismatch",
         )
 
-    def owned(self, video_id: str) -> Json:
+    def owned(self, video_id: str, *, processing_details: bool = False) -> Json:
         require(re.fullmatch(VIDEO, video_id))
         self.verify()
-        items = self.read("videos", part="snippet,status", id=video_id)["items"]
+        part = "snippet,status,processingDetails" if processing_details else "snippet,status"
+        items = self.read("videos", part=part, id=video_id)["items"]
         require(
             len(items) == 1
             and items[0]["id"] == video_id

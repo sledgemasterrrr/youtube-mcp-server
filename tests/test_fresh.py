@@ -14,9 +14,13 @@ from youtube_mcp.config import Refused
 from youtube_mcp.tools import fresh
 
 DATA = b"0000ftypisom" + b"a" * 32
+IMAGE = b"\xff\xd8\xff" + b"thumbnail-fixture"
+IMAGE_SHA = hashlib.sha256(IMAGE).hexdigest()
 
 
-def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=False):
+def case(
+    profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=False, thumbnail=False
+):
     clock = [1900000000]
     monkeypatch.setattr(time, "time", lambda: clock[0])
 
@@ -70,6 +74,10 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=F
     )
     if failure in {"empty_tags", "reconcile", "reconcile_mismatch"}:
         args["upload"]["tags"] = []
+    if thumbnail:
+        name = f"thumbnail-{IMAGE_SHA}.jpg"
+        (p.media / name).write_bytes(IMAGE)
+        args["upload"]["thumbnail"] = name
     if legacy:
         args.update(notify_subscribers=True, legacy_handoff_digest="a" * 64)
     row = server.dispatch(p, "preview_fresh", args)
@@ -83,6 +91,15 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=F
         if req.url.path.endswith("/channels"):
             return httpx.Response(
                 200, json={"items": [{"id": "wrong" if failure == "identity" else channel}]}
+            )
+        if req.url.path.endswith("/thumbnails/set"):
+            assert thumbnail and req.method == "POST"
+            assert req.url.params["videoId"] == "abcdefghijk"
+            assert req.content == IMAGE and req.headers["Content-Type"] == "image/jpeg"
+            if failure == "thumbnail_timeout":
+                raise httpx.ReadTimeout("ambiguous thumbnail")
+            return httpx.Response(
+                200, json={"items": [{"default": {"url": "https://example.test"}}]}
             )
         if req.method == "POST":
             assert req.url.params["notifySubscribers"] == ("true" if legacy else "false")
@@ -153,8 +170,14 @@ def case(profile, monkeypatch, letter="a", failure="", *, intake=False, legacy=F
             snippet.pop("tags")
         if failure == "reconcile_mismatch":
             snippet["description"] = "changed"
-        if failure in {"processed", "empty_tags", "reconcile", "reconcile_mismatch"}:
+        if failure in {"processed", "empty_tags", "reconcile", "reconcile_mismatch"} or thumbnail:
             status["uploadStatus"] = "processed"
+        if "processingDetails" in req.url.params.get("part", ""):
+            item["processingDetails"] = {
+                "processingStatus": "processing" if failure == "thumbnail_pending" else "succeeded"
+            }
+            if failure == "thumbnail_wrong_owner":
+                item["snippet"]["channelId"] = "wrong"
         return httpx.Response(200, json={"items": [item]})
 
     api = YouTube(p, httpx.Client(transport=httpx.MockTransport(send)))
@@ -357,3 +380,81 @@ def test_status_reconciles_known_processed_only(profile, monkeypatch, failure):
     assert jobs.status(p, r.job_id) == result
     assert server.dispatch(p, "job_status", {"job_id": r.job_id})["state"] == result["state"]
     assert calls.count("POST") == calls.count("PUT") == 1
+
+
+def test_fresh_thumbnail_pinned_after_processing(profile, monkeypatch):
+    p, api, r, args, calls, clock = case(profile, monkeypatch, thumbnail=True)
+    jobs.approve(p, r.job_id)
+    result = fresh.execute(api, r)
+    assert result["state"] == "scheduled_processing_unverified"
+    assert "thumbnail_sha256" not in result
+    assert fresh.reconcile(api, r.job_id) == result
+    assert calls.count("POST") == calls.count("PUT") == 1
+    # Complete through an explicit operation after the original approval window, even if
+    # fresh-upload admission has been disarmed. No new upload is ever permitted here.
+    clock[0] += 901
+    disabled = replace(p, fresh_channel="")
+    api.profile = disabled
+    monkeypatch.setattr(server, "YouTube", lambda *_: api)
+    result = server.dispatch(disabled, "finish_fresh_thumbnail", {"job_id": r.job_id})
+    assert result["state"] == "scheduled_processed"
+    assert result["thumbnail_sha256"] == IMAGE_SHA
+    assert result["plan"]["metadata"]["thumbnail"] == args["upload"]["thumbnail"]
+    assert server.dispatch(disabled, "job_status", {"job_id": r.job_id}) == result
+    assert server.dispatch(disabled, "finish_fresh_thumbnail", {"job_id": r.job_id}) == result
+    assert calls.count("POST") == 2 and calls.count("PUT") == 1
+
+
+@pytest.mark.parametrize(
+    "failure", ["thumbnail_pending", "thumbnail_wrong_owner", "thumbnail_timeout"]
+)
+def test_thumbnail_completion_holds_without_repeat(profile, monkeypatch, failure):
+    p, api, r, _, calls, _ = case(profile, monkeypatch, failure=failure, thumbnail=True)
+    jobs.approve(p, r.job_id)
+    pending = fresh.execute(api, r)
+    if failure == "thumbnail_pending":
+        assert fresh.finish_thumbnail(api, r.job_id) == pending
+        assert calls.count("POST") == 1
+    elif failure == "thumbnail_wrong_owner":
+        with pytest.raises(Refused):
+            fresh.finish_thumbnail(api, r.job_id)
+        assert calls.count("POST") == 1
+    else:
+        with pytest.raises(httpx.ReadTimeout):
+            fresh.finish_thumbnail(api, r.job_id)
+        assert calls.count("POST") == 2
+        assert fresh.finish_thumbnail(api, r.job_id) == pending
+        assert calls.count("POST") == 2
+    assert fresh.reconcile(api, r.job_id) == pending
+    assert "thumbnail_sha256" not in jobs.status(p, r.job_id)
+    assert calls.count("PUT") == 1
+
+
+@pytest.mark.parametrize("changed_after_upload", [False, True])
+def test_thumbnail_hash_must_still_match(profile, monkeypatch, changed_after_upload):
+    p, api, r, args, calls, _ = case(profile, monkeypatch, thumbnail=True)
+    jobs.approve(p, r.job_id)
+    if changed_after_upload:
+        assert fresh.execute(api, r)["state"] == "scheduled_processing_unverified"
+    (p.media / args["upload"]["thumbnail"]).write_bytes(IMAGE + b"changed")
+    with pytest.raises(Refused):
+        if changed_after_upload:
+            fresh.finish_thumbnail(api, r.job_id)
+        else:
+            fresh.execute(api, r)
+    assert calls.count("POST") == calls.count("PUT") == int(changed_after_upload)
+    assert "thumbnail_sha256" not in jobs.status(p, r.job_id)
+
+
+def test_thumbnail_preview_requires_content_address(profile, monkeypatch):
+    p, _, _, args, calls, _ = case(profile, monkeypatch, thumbnail=True)
+    (p.media / "arbitrary.jpg").write_bytes(IMAGE)
+    args["upload"]["thumbnail"] = "arbitrary.jpg"
+    with pytest.raises(Refused):
+        server.dispatch(p, "preview_fresh", args)
+    name = f"thumbnail-{'a' * 64}.jpg"
+    (p.media / name).write_bytes(IMAGE)
+    args["upload"]["thumbnail"] = name
+    with pytest.raises(Refused):
+        server.dispatch(p, "preview_fresh", args)
+    assert calls == []
