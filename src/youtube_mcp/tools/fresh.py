@@ -41,8 +41,8 @@ def thumbnail_digest(spec: Upload) -> str | None:
     if spec.thumbnail is None:
         return None
     match = re.fullmatch(r"thumbnail-([0-9a-f]{64})\.(jpg|png)", spec.thumbnail)
-    require(match is not None, "Use a content-addressed thumbnail filename")
-    assert match is not None
+    if match is None:
+        raise Refused("Use a content-addressed thumbnail filename")
     return match.group(1)
 
 
@@ -152,7 +152,8 @@ def finish_thumbnail(api: YouTube, job: str) -> Json:
     )
     spec = Upload.model_validate(plan["metadata"])
     digest = thumbnail_digest(spec)
-    require(spec.thumbnail is not None and digest is not None)
+    if spec.thumbnail is None or digest is None:
+        raise Refused("Approved thumbnail required")
     if row["state"] == "scheduled_processed":
         return row
     require(row["state"] in {"check_studio", "scheduled_processing_unverified"})
@@ -161,7 +162,6 @@ def finish_thumbnail(api: YouTube, job: str) -> Json:
         return row
     target = plan["publish_at"]
     require(datetime.fromisoformat(target).timestamp() > time.time())
-    assert spec.thumbnail is not None and digest is not None
     with opened(p.media, spec.thumbnail, image=True) as image:
         require(image.digest == digest, "Thumbnail changed")
         resource = api.owned(video_id, processing_details=True)
@@ -213,8 +213,7 @@ def execute(api: YouTube, request: Execute) -> Json:
     check_thumbnail(p, spec)
     with opened(p.media, spec.file) as video:
         require(
-            video.digest == plan["video_sha256"]
-            and spec.file == f"release-{video.digest}.mp4"
+            video.digest == plan["video_sha256"] and spec.file == f"release-{video.digest}.mp4"
         )
         api.verify()
         budget(p, 60 if spec.thumbnail else 8)
