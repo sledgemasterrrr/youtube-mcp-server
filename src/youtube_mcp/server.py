@@ -29,7 +29,7 @@ from starlette.types import Message, Receive, Scope, Send
 from youtube_mcp import auth, jobs, native_broker, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
-from youtube_mcp.tools import adoption, editorial, fresh, intake, research, sync
+from youtube_mcp.tools import adoption, census, editorial, fresh, intake, research, sync
 from youtube_mcp.tools import publishing as pub
 from youtube_mcp.utils.quota import quota
 
@@ -90,6 +90,11 @@ def catalog(p: Profile) -> ToolMap:
                 ),
             }
         )
+    if census.enabled(p):
+        entries["channel_census"] = (
+            census.Request,
+            "Page owned uploads and local attempt evidence. No writes.",
+        )
     if adoption.enabled(p):
         entries["prepare_native_draft"] = (
             adoption.Prepare,
@@ -146,6 +151,9 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
             return intake.handle(p, request)
     with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
         api = YouTube(p, http)
+        if isinstance(request, census.Request):
+            http.timeout = httpx.Timeout(5)
+            return census.page(api, request)
         if isinstance(request, adoption.Prepare):
             return adoption.prepare(api, request)
         if isinstance(request, research.Research):
