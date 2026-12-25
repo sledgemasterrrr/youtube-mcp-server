@@ -32,6 +32,7 @@ from youtube_mcp.tools import adopt_schedule as a
         "late",
         "qualified",
         "unbound",
+        "missing_disclosure",
         "channel",
         "readback",
         "grant",
@@ -134,6 +135,8 @@ def test_once(profile, monkeypatch, tmp_path, fault):
     monkeypatch.setenv("YT_NATIVE_MANAGEMENT_CHANNEL", "other" if fault == "channel" else p.channel)
     monkeypatch.setenv("YT_NATIVE_EXECUTE", "off" if fault == "off" else "one-existing-release")
     status = {k: item["status"][k] for k in (*a.q.FIELDS, "containsSyntheticMedia")}
+    if fault == "missing_disclosure":
+        del item["status"]["containsSyntheticMedia"]
     body = dict(
         id=video, snippet=spec.metadata()["snippet"], status={**status, "publishAt": target}
     )
