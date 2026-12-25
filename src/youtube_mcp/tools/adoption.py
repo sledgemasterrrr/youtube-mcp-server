@@ -16,6 +16,26 @@ from youtube_mcp.tools.publishing import Input
 from youtube_mcp.tools.queue_review import check_etag, preserved
 
 
+def disclosure(pin: Json, row: Json) -> Json:
+    """Only protected origin/owner records supply evidence, never MCP arguments."""
+    record = pin.get("disclosure", {})
+    require(isinstance(record, dict) and pin.get("disclosure_etag") == row["etag"])
+    require(set(record) == {"mode", "source", "value", "evidence"})
+    require(
+        type(record["value"]) is bool
+        and isinstance(record["evidence"], str)
+        and re.fullmatch("[0-9a-f]{64}", record["evidence"])
+    )
+    require(
+        (record["mode"], record["source"])
+        in (("preserve", "studio"), ("preserve", "write_receipt"), ("set", "owner_decision"))
+    )
+    # videos.list normally omits this field. Never derive an answer from absence.
+    if "containsSyntheticMedia" in row["status"]:
+        require(row["status"]["containsSyntheticMedia"] is record["value"])
+    return dict(record)
+
+
 def review(api: YouTube, video: str, target: str, *, enabled: bool = False) -> Json:
     """Caller holds profile lock. Protected local evidence must come from independent issuers."""
     p = api.profile
@@ -61,10 +81,7 @@ def review(api: YouTube, video: str, target: str, *, enabled: bool = False) -> J
     )
     status = row["status"]
     require(status["privacyStatus"] == "private" and "publishAt" not in status)
-    require(
-        type(pin["disclosure"]) is bool
-        and status.get("containsSyntheticMedia") is pin["disclosure"]
-    )
+    evidence = disclosure(pin, row)
     require(not re.search(r"\b(test|fixture|sample|dummy|smoke)\b", row["snippet"]["title"], re.I))
     now = time.time()
     require(
@@ -72,6 +89,7 @@ def review(api: YouTube, video: str, target: str, *, enabled: bool = False) -> J
     )
     return dict(
         state="review_only",
+        disclosure=evidence,
         channel=p.channel,
         video=video,
         sha256=sha,

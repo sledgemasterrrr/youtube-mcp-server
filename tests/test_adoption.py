@@ -27,6 +27,10 @@ from youtube_mcp.tools.queue_review import preserved
         "unknown",
         "expired",
         "disclosure",
+        "bad_value",
+        "conflicting",
+        "stale_evidence",
+        "set",
         "stale",
     ],
 )
@@ -37,7 +41,9 @@ def test_review(profile, monkeypatch, fault):
     item["snippet"]["title"] = "Field report"
     status = item["status"]
     status.pop("publishAt")
-    status["containsSyntheticMedia"] = False
+    status.pop("containsSyntheticMedia", None)
+    if fault == "conflicting":
+        status["containsSyntheticMedia"] = True
     video = item["id"]
     raw = b"0000ftypisom"
     sha = hashlib.sha256(raw).hexdigest()
@@ -45,7 +51,18 @@ def test_review(profile, monkeypatch, fault):
     item["fileDetails"] = dict(fileName="source.mp4", fileSize=str(len(raw)))
     link = dict(video=video, channel=p.channel, sha256=sha)
     target = "2020-01-01T00:00:00Z" if fault == "late" else "2031-01-01T00:00:00Z"
-    pin = dict(**link, file="source.mp4", purpose="verified_production_upload", disclosure=False)
+    pin = dict(
+        **link,
+        file="source.mp4",
+        purpose="verified_production_upload",
+        disclosure_etag=item["etag"] if fault != "stale_evidence" else "prior",
+        disclosure=dict(
+            mode="set" if fault == "set" else "preserve",
+            source="owner_decision" if fault == "set" else "write_receipt",
+            value=0 if fault == "bad_value" else False,
+            evidence="b" * 64,
+        ),
+    )
     census = dict(
         **link,
         checked=1900000000,
@@ -77,7 +94,7 @@ def test_review(profile, monkeypatch, fault):
     if fault == "expired":
         census["checked"] -= 31
     if fault == "disclosure":
-        status.pop("containsSyntheticMedia")
+        pin.pop("disclosure")
     if fault == "stale":
         item["etag"] = "changed"
     for name, data in [("origin", pin), ("inventory", census)]:
@@ -87,8 +104,9 @@ def test_review(profile, monkeypatch, fault):
     api = Mock(spec_set=["profile", "verify", "read"])
     api.profile = p
     api.read.return_value = {"items": [item]}
-    if fault == "ok":
-        assert adoption.review(api, video, target, enabled=True)["executable"] is False
+    if fault in ("ok", "set"):
+        result = adoption.review(api, video, target, enabled=True)
+        assert result["executable"] is False and result["disclosure"] == pin["disclosure"]
         api.verify.assert_called_once()
         api.read.assert_called_once_with("videos", part="snippet,status,fileDetails", id=video)
     else:
@@ -133,7 +151,18 @@ def test_dispatch_native(profile, monkeypatch, fault):
     if fault != "no_origin":
         auth.save(
             p.secrets / "native-origin.json",
-            dict(**link, file="source.mp4", purpose="verified_production_upload", disclosure=False),
+            dict(
+                **link,
+                file="source.mp4",
+                purpose="verified_production_upload",
+                disclosure_etag=item["etag"] if fault != "stale_evidence" else "prior",
+                disclosure=dict(
+                    mode="set" if fault == "set" else "preserve",
+                    source="owner_decision" if fault == "set" else "write_receipt",
+                    value=0 if fault == "bad_value" else False,
+                    evidence="b" * 64,
+                ),
+            ),
         )
     auth.save(
         p.secrets / "native-inventory.json",
