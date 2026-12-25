@@ -190,7 +190,8 @@ def schedule(
             set(status) <= set(q.FIELDS) | {"uploadStatus", "madeForKids", "containsSyntheticMedia"}
         )
         require(
-            status["containsSyntheticMedia"] is spec.synthetic_media
+            "containsSyntheticMedia" in status
+            and status["containsSyntheticMedia"] is spec.synthetic_media
             and status["selfDeclaredMadeForKids"] is spec.made_for_kids
         )
         require(spec.file == before["fileDetails"]["fileName"])

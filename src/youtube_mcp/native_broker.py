@@ -24,7 +24,7 @@ class Broker(Profile):
 
 
 class Request(Input):
-    action: Literal["preview", "submit", "receipt"]
+    action: Literal["preview", "submit", "receipt", "fixture_preview", "fixture_probe"]
     channel: str
     video: str = Field(pattern=r"^[a-zA-Z0-9_-]{11}$")
     decision: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
@@ -121,6 +121,11 @@ def dispatch(p: Profile, r: Request) -> Json:
     from youtube_mcp.tools.adopt_schedule import schedule
 
     require(enabled(p) and r.channel == p.channel)
+    if r.action in ("fixture_preview", "fixture_probe"):
+        from youtube_mcp.fixture_probe import probe
+
+        return probe(p, r)
+    require(not os.getenv("YT_NATIVE_FIXTURE"))
     if r.action == "receipt":
         require(r.decision and r.owner is None and r.reservation is None)
         enrollment(p)

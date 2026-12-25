@@ -45,10 +45,10 @@ def _attestation() -> Json:
         return proof
 
 
-def _check(p: Profile, proof: Json) -> None:
+def _check(p: Profile, proof: Json, *, purpose: str = PURPOSE) -> None:
     require(set(proof) == {"purpose", "channel", "video", "client_sha256", "disclosure", "issued"})
     candidate_only(p, proof["channel"])
-    require(proof["purpose"] == PURPOSE and re.fullmatch(VIDEO, proof["video"]))
+    require(proof["purpose"] == purpose and re.fullmatch(VIDEO, proof["video"]))
     require(type(proof["disclosure"]) is bool and type(proof["issued"]) is int)
     require(proof["issued"] <= time.time() < proof["issued"] + 300)
 
