@@ -212,9 +212,7 @@ def execute(api: YouTube, request: Execute) -> Json:
     guard()
     check_thumbnail(p, spec)
     with opened(p.media, spec.file) as video:
-        require(
-            video.digest == plan["video_sha256"] and spec.file == f"release-{video.digest}.mp4"
-        )
+        require(video.digest == plan["video_sha256"] and spec.file == f"release-{video.digest}.mp4")
         api.verify()
         budget(p, 60 if spec.thumbnail else 8)
         quota(p, "videos.insert")
