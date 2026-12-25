@@ -1,12 +1,14 @@
 """Authenticated stateless MCP over HTTP or a trusted local stdio pipe."""
 
 import argparse
+import hashlib
 import hmac
 import json
 import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -21,13 +23,13 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
-from youtube_mcp import auth, jobs
+from youtube_mcp import auth, jobs, native_broker, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
-from youtube_mcp.tools import editorial, fresh, research, sync
+from youtube_mcp.tools import adoption, editorial, fresh, intake, research, sync
 from youtube_mcp.tools import publishing as pub
 from youtube_mcp.utils.quota import quota
 
@@ -35,6 +37,14 @@ ToolMap = dict[str, tuple[type[pub.Input], str]]
 
 
 def catalog(p: Profile) -> ToolMap:
+    if isinstance(p, native_broker.Broker):
+        require(native_broker.enabled(p))
+        return {
+            "native_schedule": (
+                native_broker.Request,
+                "Review, submit or check one pinned native release. Requires independent owner and queue proofs.",
+            )
+        }
     entries: ToolMap = {
         "seo_package": (
             editorial.Brief,
@@ -80,11 +90,29 @@ def catalog(p: Profile) -> ToolMap:
                 ),
             }
         )
+    if adoption.enabled(p):
+        entries["prepare_native_draft"] = (
+            adoption.Prepare,
+            "Review one owned private draft. No schedule, upload or approval.",
+        )
+    if intake.enabled(p):
+        entries["media_begin"] = (intake.Begin, "Reserve bounded private staging space.")
+        entries["media_chunk"] = (intake.Chunk, "Append one verified staging block.")
+        entries["media_finish"] = (intake.Finish, "Seal verified staging bytes. No publishing.")
     if p.fresh_enabled:
         entries["preview_fresh"] = (
             fresh.Proposal,
             "Plan a NEW upload for automatic PUBLIC release.",
         )
+        if standing.enabled(p):
+            entries["execute_standing"] = (
+                fresh.Delegated,
+                "Consume one exact owner-signed release capability.",
+            )
+            entries["stop_standing"] = (
+                standing.Stop,
+                "Persist a signed terminal lease revocation.",
+            )
         entries["execute_fresh"] = (fresh.Execute, "Submit one operator-approved public release.")
     if p.mode == "schedule":
         entries["preview_schedule"] = (
@@ -97,6 +125,10 @@ def catalog(p: Profile) -> ToolMap:
 def dispatch(p: Profile, name: str, args: Json) -> Json:
     require(name in catalog(p), "Unknown tool")
     request = catalog(p)[name][0].model_validate(args)
+    if isinstance(p, native_broker.Broker):
+        if not isinstance(request, native_broker.Request):
+            raise Refused("Broker operation required")
+        return native_broker.dispatch(p, request)
     if isinstance(request, editorial.Brief):
         return editorial.package(request)
     if name == "profile_status":
@@ -107,8 +139,15 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return jobs.status(p, request.job_id)
     if name == "channel_sync":
         return sync.bounded(p)
+    if isinstance(request, standing.Stop):
+        return standing.stop(p, request)
+    if isinstance(request, intake.Begin):
+        with p.exclusive():
+            return intake.handle(p, request)
     with p.exclusive(), httpx.Client(timeout=90, trust_env=False) as http:
         api = YouTube(p, http)
+        if isinstance(request, adoption.Prepare):
+            return adoption.prepare(api, request)
         if isinstance(request, research.Research):
             return research.research(api, request)
         if isinstance(request, research.History):
@@ -153,11 +192,24 @@ def protocol(p: Profile) -> Server[Any, Any]:
                     not in {
                         "preview_upload",
                         "preview_schedule",
+                        "native_schedule",
                         "execute_approved",
                         "preview_fresh",
+                        "media_begin",
+                        "media_chunk",
+                        "media_finish",
                         "execute_fresh",
+                        "execute_standing",
+                        "stop_standing",
                     },
-                    destructiveHint=name in {"execute_approved", "execute_fresh"},
+                    destructiveHint=name
+                    in {
+                        "native_schedule",
+                        "execute_approved",
+                        "execute_fresh",
+                        "execute_standing",
+                        "stop_standing",
+                    },
                     openWorldHint=True,
                 ),
             )
@@ -182,6 +234,8 @@ def protocol(p: Profile) -> Server[Any, Any]:
 
 class PrivateHTTP:
     def __init__(self, p: Profile, port: int):
+        self.profile = p
+        self.bulk_lock = threading.Lock()
         self.authorization = p.bearer()
         self.hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
         if host := os.getenv("YT_HTTP_HOST"):
@@ -208,6 +262,86 @@ class PrivateHTTP:
 
         self.lifecycle = Starlette(lifespan=lifespan)
 
+    def sealed(self, headers: Headers) -> Response:
+        def one(key: str) -> str:
+            values = headers.getlist("x-media-" + key)
+            require(len(values) == 1)
+            return values[0]
+
+        def number(key: str) -> int:
+            value = one(key)
+            require(re.fullmatch(r"0|[1-9][0-9]{0,9}", value))
+            return int(value)
+
+        require(headers.getlist("content-length") in ([], ["0"]))
+        require(not any(k in headers for k in ("transfer-encoding", "content-encoding", "range")))
+        spec = intake.Begin(channel=one("channel"), sha256=one("sha256"), length=number("length"))
+        offset = number("offset")
+        with self.profile.exclusive():
+            data = intake.read_sealed(self.profile, spec, offset)
+        return Response(
+            data,
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "private, no-store, no-transform",
+                "X-Media-Channel": spec.channel,
+                "X-Media-Length": str(spec.length),
+                "X-Media-Sha256": spec.sha256,
+                "X-Media-Offset": str(offset),
+                "X-Media-Checksum": hashlib.sha256(data).hexdigest(),
+            },
+        )
+
+    async def binary(self, headers: Headers, receive: Receive) -> Response:
+        def one(name: str) -> str:
+            values = headers.getlist(name)
+            require(len(values) == 1)
+            return values[0]
+
+        def number(name: str) -> int:
+            value = one(name)
+            require(re.fullmatch(r"0|[1-9][0-9]{0,9}", value))
+            return int(value)
+
+        require(
+            one("content-type") == "application/octet-stream"
+            and "transfer-encoding" not in headers
+            and "content-encoding" not in headers
+        )
+        length = number("content-length")
+        if not 0 < length <= intake.BULK:
+            return Response(status_code=413)
+        channel = one("x-media-channel")
+        require(channel == self.profile.channel)
+        data = bytearray()
+        with anyio.fail_after(30):
+            while True:
+                msg = await receive()
+                require(msg["type"] == "http.request")
+                part = msg.get("body", b"")
+                require(len(part) <= length - len(data))
+                data.extend(part)
+                if not msg.get("more_body", False):
+                    break
+        require(len(data) == length)
+        request = intake.Binary(
+            channel=channel,
+            sha256=one("x-media-sha256"),
+            ticket=one("x-media-ticket"),
+            offset=number("x-media-offset"),
+            length=number("x-media-length"),
+            checksum=one("x-media-checksum"),
+            data=bytes(data),
+        )
+
+        def save() -> int:
+            with self.profile.exclusive():
+                return int(intake.handle(self.profile, request)["offset"])
+
+        return JSONResponse(
+            {"offset": await anyio.to_thread.run_sync(save)}, headers={"Cache-Control": "no-store"}
+        )
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.lifecycle(scope, receive, send)
@@ -226,6 +360,40 @@ class PrivateHTTP:
             response = Response(status_code=400)
         elif scope["path"] == "/health" and scope["method"] == "GET":
             response = Response(status_code=204)
+        elif (
+            scope["path"] == "/private/media-sealed"
+            and scope.get("raw_path") == b"/private/media-sealed"
+            and intake.enabled(self.profile)
+            and os.getenv("YT_SEALED_READ_CHANNEL") == self.profile.channel
+        ):
+            if scope["method"] != "GET" or origins:
+                response = Response(status_code=403)
+            elif not self.bulk_lock.acquire(blocking=False):
+                response = Response(status_code=429)
+            else:
+                try:
+                    response = await anyio.to_thread.run_sync(self.sealed, headers)
+                except Exception:
+                    response = Response(status_code=400)
+                finally:
+                    self.bulk_lock.release()
+        elif (
+            scope["path"] == "/private/media-block"
+            and scope.get("raw_path") == b"/private/media-block"
+            and intake.enabled(self.profile)
+            and os.getenv("YT_BINARY_CHANNEL") == self.profile.channel
+        ):
+            if scope["method"] != "POST" or origins:
+                response = Response(status_code=403)
+            elif not self.bulk_lock.acquire(blocking=False):
+                response = Response(status_code=429)
+            else:
+                try:
+                    response = await self.binary(headers, receive)
+                except Exception:
+                    response = Response(status_code=400)
+                finally:
+                    self.bulk_lock.release()
         elif scope["path"] != "/mcp":
             response = Response(status_code=404)
         elif scope["method"] != "POST":
@@ -255,7 +423,20 @@ async def stdio(p: Profile) -> None:
 
 def cli() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("http", "stdio", "health", "provision", "approve"))
+    parser.add_argument(
+        "command",
+        choices=(
+            "http",
+            "stdio",
+            "health",
+            "provision",
+            "approve",
+            "native-broker",
+            "native-health",
+            "native-preview",
+            "native-schedule",
+        ),
+    )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
         "--container", action="store_true", help="Bind inside an isolated Docker bridge"
@@ -267,9 +448,16 @@ def cli() -> None:
         help="Allow the broad youtube.force-ssl grant during desktop consent",
     )
     args = parser.parse_args()
-    p = Profile.load()
-    quota(p)
-    jobs.purge(p)
+    if args.command in ("native-preview", "native-schedule"):
+        from youtube_mcp.tools import adopt_schedule
+
+        adopt_schedule.run(args.command == "native-schedule")
+        return
+    broker = args.command in ("native-broker", "native-health")
+    p = native_broker.load() if broker else Profile.load()
+    if not broker:
+        quota(p)
+        jobs.purge(p)
     if args.command == "provision":
         if p.mode == "schedule" and not args.allow_scheduling_scope:
             parser.error(
@@ -278,9 +466,9 @@ def cli() -> None:
             )
         auth.provision(p)
         return
-    if p.mode != "offline":
+    if not broker and p.mode != "offline":
         auth.load(p)
-    if args.command == "health":
+    if args.command in ("health", "native-health"):
         response = httpx.get(
             f"http://127.0.0.1:{args.port}/health",
             headers={"Authorization": p.bearer().decode()},

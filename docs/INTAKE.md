@@ -1,0 +1,20 @@
+# Private media intake
+
+Disabled unless stage mode and YT_INTAKE_CHANNEL exactly matches the channel ID. No Google calls, publication, approval or remote cleanup. Use only the existing restricted private MCP connection with authenticated channel-specific dashboard requests. Keep bearer and ticket out of browser storage and logs. Local stdio is a trusted process boundary. No new ports. No live rollout in this draft.
+
+Requires separate owner-approved host setup. Mount the same dedicated profile staging directory as the existing read-only media root and as /intake writable. This gives the process write access through the alias. Use an isolated empty directory owned by the process with mode 0700, no shared writers, hard links supported and a local filesystem quota. Never alias a library, another profile, state or secrets. Preserve existing staged media and outstanding jobs. Do not switch roots until reconciled.
+
+Dashboard backend sends channel, sha256 (lowercase hex of complete MP4) and length (bytes) on every call. Never accept user paths or URLs.
+
+1. media_begin returns receiving, ticket and next offset. Repeat after interruption using the same fields. If already sealed, verify the returned channel, digest and length.
+2. media_chunk adds ticket, offset, data (standard base64 of 32768 bytes except the final remainder), checksum (lowercase hex SHA-256 of decoded block). Send sequentially. Exact repeated blocks are accepted. Follow the returned offset. No parallel sends. Preserve the 64 KiB request limit.
+3. media_finish adds ticket. Only sealed with matching fields and release-<sha256>.mp4 is usable by a separate preview. MP4 header validation is not a codec or safety scan. Do not automatically schedule.
+
+Maximum 2 GiB per file and 8 GiB or 128 lifetime reservations per profile, including abandoned files. No automatic eviction. Partial disk writes, crash during hard-link sealing, mismatched hashes or unknown results require inspection if begin cannot resume. Never overwrite, rename or retry with a new digest to bypass a hold. Many small requests can incur provider costs. Check existing free allowance and bound dashboard throughput before enabling.
+## Optional private binary transport
+
+Requires both YT_BINARY_CHANNEL and YT_INTAKE_CHANNEL set to the exact stage profile channel. No new listener. The dashboard backend uses the existing matching private VPC service and mTLS only. No browser bearer, public DNS, general proxy or redirects. Keep media_begin and media_finish on MCP. Replace only media_chunk with POST /private/media-block (exact path, no query or Origin). Require the same Authorization and fixed upstream Host. Send application/octet-stream with exact Content-Length and no compression or transfer encoding. X-Media-Channel, X-Media-Ticket, X-Media-Length (whole file decimal), X-Media-Sha256, X-Media-Offset (decimal), X-Media-Checksum (block SHA-256 lowercase hex) are mandatory singleton headers. Send exactly 4194304 bytes except the final remainder. Read offset from the JSON response. One request at a time. On interruption query media_begin for the authoritative offset before resuming. Replayed identical complete blocks before sealing return current offset. After sealing use media_begin only.
+
+Existing MCP-only proxies will block this route. Before activation review a separate exact nginx location on the private mTLS listener with POST only, same client certificate enforcement and upstream authorization, fixed Host, 4m body cap and no body/header logging or disk spooling. Preserve Content-Length using fixed-length Worker bodies and HTTP/1.1 upstream. Do not relax MCP's 65536-byte parser or global proxy limits. The server gives each block 30 seconds and accepts one concurrent binary reader per process. Validate VPC body forwarding, Worker CPU/memory, timeouts, rate limits and no extra charges with synthetic data before enabling. No proxy or Worker changes in this draft.
+
+Estimated 273 decimal MB needs 66 blocks plus two MCP calls (68 total), 273 MiB needs 69 plus two (71 total), excluding initialization and recovery. No measured throughput or live routing qualification.

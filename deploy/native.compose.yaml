@@ -1,0 +1,51 @@
+services:
+  native-broker:
+    profiles: [native-review]
+    image: "${NATIVE_REPOSITORY:?verified repository}@sha256:${NATIVE_DIGEST:?verified digest hex}"
+    pull_policy: never
+    command: ["native-broker", "--container"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    environment:
+      YT_CHANNEL_ID: "${NATIVE_CHANNEL:?exact channel}"
+      YT_NATIVE_MANAGEMENT_CHANNEL: "${NATIVE_CHANNEL:?exact channel}"
+      YT_NATIVE_BROKER_CHANNEL: "${NATIVE_CHANNEL:?exact channel}"
+      YT_HTTP_HOST: "native-broker:8000"
+    healthcheck:
+      test: ["CMD", "youtube-studio-mcp", "native-health"]
+      interval: 45s
+      timeout: 15s
+      retries: 3
+    networks: [private]
+    volumes:
+      - type: bind
+        source: ${NATIVE_ROOT:?isolated candidate root}/state
+        target: /candidate/state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${NATIVE_ROOT:?isolated candidate root}/secrets
+        target: /candidate/secrets
+        bind: {create_host_path: false}
+        read_only: true
+      - type: bind
+        source: ${NATIVE_ROOT:?isolated candidate root}/media
+        target: /candidate/media
+        bind: {create_host_path: false}
+        read_only: true
+      - type: bind
+        source: ${NATIVE_ROOT:?isolated candidate root}/broker
+        target: /broker
+        bind: {create_host_path: false}
+        read_only: true
+      - type: bind
+        source: ${NATIVE_ROOT:?isolated candidate root}/native
+        target: /native
+        bind: {create_host_path: false}
+        read_only: true
+networks:
+  private:
+    external: true
+    name: "${NATIVE_NETWORK:?existing trusted private bridge}"
