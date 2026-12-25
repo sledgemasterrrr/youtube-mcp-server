@@ -12,10 +12,10 @@ from pathlib import Path
 
 import httpx
 
-from youtube_mcp import auth, native_broker, standing
+from youtube_mcp import auth, native_broker, native_passkey, standing
 from youtube_mcp import qualify_private as q
 from youtube_mcp.api import DATA, Json
-from youtube_mcp.config import VIDEO, Profile, require
+from youtube_mcp.config import VIDEO, Profile, Refused, require
 from youtube_mcp.jobs import canonical
 from youtube_mcp.management import candidate_only
 from youtube_mcp.media import opened
@@ -215,6 +215,9 @@ def schedule(
                 require(time.time() < checked + 30)
                 return {
                     **plan,
+                    **native_passkey.issue(
+                        p, config, decision, min(checked + 30, pin["issued"] + 900)
+                    ),
                     "prior": status,
                     "decision": decision,
                     "expires": min(checked + 30, pin["issued"] + 900),
@@ -256,6 +259,10 @@ def schedule(
                 "CREATE TABLE IF NOT EXISTS native_receipts(claim TEXT PRIMARY KEY,decision TEXT UNIQUE,approved REAL,etag TEXT)"
             )
             if broker is not None:
+                if "passkey" in config:
+                    if broker.owner is None:
+                        raise Refused("Owner assertion required")
+                    native_passkey.check(db, config, decision, broker.owner, consume=True)
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS native_owner_decisions(decision TEXT PRIMARY KEY, evidence TEXT UNIQUE)"
                 )
@@ -276,7 +283,7 @@ def schedule(
         else:
             require(
                 native_broker.enrollment(p) == config
-                and native_broker.authorize(p, broker, pin, decision) == claim
+                and native_broker.authorize(p, broker, pin, decision, claimed=True) == claim
             )
         require(approved <= time.time() < min(approved + 120, pin["issued"] + 900))
         require(datetime.fromisoformat(target).timestamp() > time.time() + 3600)
