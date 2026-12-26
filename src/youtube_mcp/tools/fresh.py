@@ -180,8 +180,7 @@ def finish_thumbnail(api: YouTube, job: str) -> Json:
         ):
             return row
         budget(p, 50)
-        standing.image_guard(p, row)
-        jobs.claim_thumbnail(p, job, video_id, digest)
+        standing.image_guard(p, row, claim_digest=digest)
         api.thumbnail(video_id, image)
         jobs.progress(p, job, video_id, "scheduled_processed")
     return jobs.status(p, job)

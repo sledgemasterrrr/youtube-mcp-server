@@ -358,54 +358,60 @@ def reserve(p: Profile, plan: Json, proof: Proof, created: int, measured: str) -
             )
 
 
-def image_guard(p: Profile, row: Json) -> None:
-    """Under the dispatch lock, check ongoing authority, never replay admission."""
+def image_guard(p: Profile, row: Json, *, claim_digest: str | None = None) -> None:
+    """Commit of the guarded claim admits the write. A later stop cannot undo it."""
+    with database(p) as db:  # BEGIN IMMEDIATE, shared with stop_standing.
+        _check_image(p, row, db)
+        if claim_digest is not None:
+            jobs.claim_thumbnail(db, row["job_id"], row["video_id"], claim_digest)
+
+
+def _check_image(p: Profile, row: Json, db: sqlite3.Connection) -> None:
     job, plan = row["job_id"], row["plan"]
-    with database(p) as db:
 
-        def present(table: str) -> bool:
-            return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone())
+    def present(table: str) -> bool:
+        return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone())
 
-        claim = (
-            present("standing_claims")
-            and db.execute("SELECT 1 FROM standing_claims WHERE job=?", (job,)).fetchone()
+    claim = (
+        present("standing_claims")
+        and db.execute("SELECT 1 FROM standing_claims WHERE job=?", (job,)).fetchone()
+    )
+    image = (
+        present("standing_images")
+        and db.execute("SELECT 1 FROM standing_images WHERE job=?", (job,)).fetchone()
+    )
+    if not claim and not image and row["expires_unix"] is None:
+        return  # Existing separately approved non-standing flow.
+    check(claim and image and enabled(p))
+    check(os.getenv("YT_PRODUCTION_CHANNEL") == p.channel)
+    check(os.getenv("YT_INTAKE_CHANNEL") == p.channel)
+    check(plan["notify_subscribers"] is False and "legacy_handoff_digest" not in plan)
+    check(os.getenv("YT_LEGACY_NOTIFY_JOB") is None)
+    check(row["state"] == "scheduled_processing_unverified")
+    pins = json.loads(secret(p.secrets / "standing.json"))
+    now = int(time.time())
+    bound = db.execute(
+        """SELECT c.lease FROM standing_claims c
+        JOIN standing_images i USING(job,claim,lease,evidence)
+        JOIN jobs j ON j.id=c.job
+        WHERE c.job=? AND i.pins=? AND i.ends=j.expires AND i.ends>? AND j.video=? AND j.state=?""",
+        (job, digest(pins), now, row["video_id"], row["state"]),
+    ).fetchone()
+    check(bound and digest(plan) == job)
+    policy = pins["policy"]
+    check(pins["active"] == digest(policy) and policy["start"] <= now < policy["end"])
+    if present("standing_stops"):
+        check(
+            not db.execute(
+                "SELECT 1 FROM standing_stops WHERE lease IN (?,?)", (pins["active"], bound[0])
+            ).fetchone()
         )
-        image = (
-            present("standing_images")
-            and db.execute("SELECT 1 FROM standing_images WHERE job=?", (job,)).fetchone()
-        )
-        if not claim and not image and row["expires_unix"] is None:
-            return  # Existing separately approved non-standing flow.
-        check(claim and image and enabled(p))
-        check(os.getenv("YT_PRODUCTION_CHANNEL") == p.channel)
-        check(os.getenv("YT_INTAKE_CHANNEL") == p.channel)
-        check(plan["notify_subscribers"] is False and "legacy_handoff_digest" not in plan)
-        check(os.getenv("YT_LEGACY_NOTIFY_JOB") is None)
-        check(row["state"] == "scheduled_processing_unverified")
-        pins = json.loads(secret(p.secrets / "standing.json"))
-        now = int(time.time())
-        bound = db.execute(
-            """SELECT c.lease FROM standing_claims c
-            JOIN standing_images i USING(job,claim,lease,evidence)
-            JOIN jobs j ON j.id=c.job
-            WHERE c.job=? AND i.pins=? AND i.ends=j.expires AND i.ends>? AND j.video=? AND j.state=?""",
-            (job, digest(pins), now, row["video_id"], row["state"]),
-        ).fetchone()
-        check(bound and digest(plan) == job)
-        policy = pins["policy"]
-        check(pins["active"] == digest(policy) and policy["start"] <= now < policy["end"])
-        if present("standing_stops"):
-            check(
-                not db.execute(
-                    "SELECT 1 FROM standing_stops WHERE lease IN (?,?)", (pins["active"], bound[0])
-                ).fetchone()
-            )
-        if "generation" in pins:
-            from youtube_mcp.policy_device import authorized
+    if "generation" in pins:
+        from youtube_mcp.policy_device import authorized
 
-            authorized(p, pins, db)
-        else:
-            if present("policy_decisions"):
-                check(not db.execute("SELECT 1 FROM policy_decisions").fetchone())
-            key = bytes.fromhex(pins["profiles"][p.channel][0])
-            verify(key, "production-policy", policy, bytes.fromhex(pins["signature"]))
+        authorized(p, pins, db)
+    else:
+        if present("policy_decisions"):
+            check(not db.execute("SELECT 1 FROM policy_decisions").fetchone())
+        key = bytes.fromhex(pins["profiles"][p.channel][0])
+        verify(key, "production-policy", policy, bytes.fromhex(pins["signature"]))

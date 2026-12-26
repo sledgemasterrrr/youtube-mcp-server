@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from starlette.testclient import TestClient
 
 from tests.test_fresh import IMAGE_SHA, case
-from youtube_mcp import server, standing
+from youtube_mcp import jobs, server, standing
 from youtube_mcp.config import Refused
 
 
@@ -388,18 +388,25 @@ def test_production(profile, monkeypatch, fault):
             assert second["structuredContent"]["state"] == expected
             assert calls.count("POST") == calls.count("PUT") == 1
             if fault == "device_thumbnail_stop":
-                server.dispatch(
-                    p,
-                    "stop_standing",
-                    dict(
-                        lease=pid,
-                        signature=sign(
-                            owner, "stop", dict(channel=p.channel, lease=pid, event="stop")
+                owned = api.owned
+
+                def stop_after_read(*args, **kwargs):
+                    resource = owned(*args, **kwargs)
+                    standing.stop(
+                        p,
+                        standing.Stop(
+                            lease=pid,
+                            signature=sign(
+                                owner, "stop", dict(channel=p.channel, lease=pid, event="stop")
+                            ),
                         ),
-                    ),
-                )
+                    )
+                    return resource
+
+                monkeypatch.setattr(api, "owned", stop_after_read)
                 with pytest.raises(Refused):
                     server.dispatch(p, "finish_fresh_thumbnail", {"job_id": r.job_id})
+                assert not jobs.thumbnail_attempted(p, r.job_id)
                 assert calls.count("POST") == 1
             if fault == "device_thumbnail":
                 result = server.dispatch(p, "finish_fresh_thumbnail", {"job_id": r.job_id})

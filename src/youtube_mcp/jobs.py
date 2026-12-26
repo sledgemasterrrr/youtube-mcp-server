@@ -127,12 +127,11 @@ def thumbnail_attempted(p: Profile, job: str) -> bool:
         return row is not None
 
 
-def claim_thumbnail(p: Profile, job: str, video: str, digest: str) -> None:
-    with database(p) as db:
-        changed = db.execute(
-            "INSERT OR IGNORE INTO fresh_thumbnail_attempts VALUES (?,?,?)", (job, video, digest)
-        )
-        require(changed.rowcount == 1, "Thumbnail already attempted; check Studio")
+def claim_thumbnail(db: sqlite3.Connection, job: str, video: str, digest: str) -> None:
+    changed = db.execute(
+        "INSERT OR IGNORE INTO fresh_thumbnail_attempts VALUES (?,?,?)", (job, video, digest)
+    )
+    require(changed.rowcount == 1, "Thumbnail already attempted; check Studio")
 
 
 def progress(p: Profile, job: str, video: str, state: str) -> None:
