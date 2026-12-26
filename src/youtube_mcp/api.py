@@ -84,6 +84,7 @@ class YouTube:
         *,
         notify_subscribers: bool = False,
         guard: Callable[[], None] | None = None,
+        chunk_guard: Callable[[], None] | None = None,
     ) -> Json:
         if guard:
             guard()
@@ -113,7 +114,9 @@ class YouTube:
         for block in video.blocks():
             if self.expiry < time.time() + 300:
                 self.verify()
-            if guard:
+            if chunk_guard:
+                chunk_guard()
+            elif guard:
                 guard()
             end = offset + len(block)
             response = self.request(
