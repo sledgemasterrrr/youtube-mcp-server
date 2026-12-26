@@ -8,8 +8,9 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from starlette.testclient import TestClient
 
-from tests.test_fresh import case
-from youtube_mcp import server, standing
+from tests.test_fresh import IMAGE_SHA, case
+from youtube_mcp import jobs, server, standing
+from youtube_mcp.config import Refused
 
 
 @pytest.mark.parametrize(
@@ -19,6 +20,8 @@ from youtube_mcp import server, standing
             "device_" + x
             for x in (
                 "ok",
+                "thumbnail",
+                "thumbnail_stop",
                 "expired",
                 "other",
                 "inactive",
@@ -73,6 +76,7 @@ def test_production(profile, monkeypatch, fault):
         fault if fault in ("b", "c") else "a",
         fault,
         intake=fault != "missing",
+        thumbnail=fault.startswith("device_thumbnail"),
     )
     monkeypatch.setattr(server, "YouTube", lambda *args: api)
     monkeypatch.setenv("YT_STANDING_CHANNEL", p.channel)
@@ -370,12 +374,43 @@ def test_production(profile, monkeypatch, fault):
                 assert rpc("status")["structuredContent"]["active"]
         first = submit()
         second = submit()
-        if fault in ("ok", "device_ok", "b", "c", "time", "lost"):
+        if fault.startswith("device_thumbnail") or fault in (
+            "ok",
+            "device_ok",
+            "b",
+            "c",
+            "time",
+            "lost",
+        ):
             expected = (
                 "check_studio" if fault in ("time", "lost") else "scheduled_processing_unverified"
             )
             assert second["structuredContent"]["state"] == expected
             assert calls.count("POST") == calls.count("PUT") == 1
+            if fault == "device_thumbnail_stop":
+                owned = api.owned
+
+                def stop_after_read(*args, **kwargs):
+                    resource = owned(*args, **kwargs)
+                    standing.stop(
+                        p,
+                        standing.Stop(
+                            lease=pid,
+                            signature=sign(
+                                owner, "stop", dict(channel=p.channel, lease=pid, event="stop")
+                            ),
+                        ),
+                    )
+                    return resource
+
+                monkeypatch.setattr(api, "owned", stop_after_read)
+                with pytest.raises(Refused):
+                    server.dispatch(p, "finish_fresh_thumbnail", {"job_id": r.job_id})
+                assert not jobs.thumbnail_attempted(p, r.job_id)
+                assert calls.count("POST") == 1
+            if fault == "device_thumbnail":
+                result = server.dispatch(p, "finish_fresh_thumbnail", {"job_id": r.job_id})
+                assert result["thumbnail_sha256"] == IMAGE_SHA
         else:
             assert first["isError"] and second["isError"]
             assert "POST" not in calls
