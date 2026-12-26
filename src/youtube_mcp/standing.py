@@ -91,8 +91,12 @@ def validate(
     check(re.fullmatch("[a-f0-9]{64}", media_sha) and meta["file"] == f"release-{media_sha}.mp4")
     check(
         meta["thumbnail"] is None
-        and not re.search(r"\b(test|dummy|fixture|smoke|sample)\b", meta["title"], re.I)
+        or (
+            re.fullmatch(r"production-lease/[a-f0-9]{64}", lease_role) is not None
+            and re.fullmatch(r"thumbnail-[a-f0-9]{64}\.(jpg|png)", meta["thumbnail"]) is not None
+        )
     )
+    check(not re.search(r"\b(test|dummy|fixture|smoke|sample)\b", meta["title"], re.I))
     check(
         canonical(plan)
         == canonical(

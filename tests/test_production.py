@@ -8,7 +8,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from starlette.testclient import TestClient
 
-from tests.test_fresh import case
+from tests.test_fresh import IMAGE_SHA, case
 from youtube_mcp import server, standing
 
 
@@ -19,6 +19,7 @@ from youtube_mcp import server, standing
             "device_" + x
             for x in (
                 "ok",
+                "thumbnail",
                 "expired",
                 "other",
                 "inactive",
@@ -73,6 +74,7 @@ def test_production(profile, monkeypatch, fault):
         fault if fault in ("b", "c") else "a",
         fault,
         intake=fault != "missing",
+        thumbnail=fault == "device_thumbnail",
     )
     monkeypatch.setattr(server, "YouTube", lambda *args: api)
     monkeypatch.setenv("YT_STANDING_CHANNEL", p.channel)
@@ -370,12 +372,15 @@ def test_production(profile, monkeypatch, fault):
                 assert rpc("status")["structuredContent"]["active"]
         first = submit()
         second = submit()
-        if fault in ("ok", "device_ok", "b", "c", "time", "lost"):
+        if fault in ("ok", "device_ok", "device_thumbnail", "b", "c", "time", "lost"):
             expected = (
                 "check_studio" if fault in ("time", "lost") else "scheduled_processing_unverified"
             )
             assert second["structuredContent"]["state"] == expected
             assert calls.count("POST") == calls.count("PUT") == 1
+            if fault == "device_thumbnail":
+                result = server.dispatch(p, "finish_fresh_thumbnail", {"job_id": r.job_id})
+                assert result["thumbnail_sha256"] == IMAGE_SHA
         else:
             assert first["isError"] and second["isError"]
             assert "POST" not in calls
