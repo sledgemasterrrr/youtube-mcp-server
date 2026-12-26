@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from datetime import UTC, datetime
 
 from pydantic import Field
@@ -95,7 +96,9 @@ def local(p: Profile) -> tuple[list[Json], list[Json], list[str]]:
             and (action == "stage" or "fresh-slot:" + slot not in attempted)
         ):
             state = "expired_unsubmitted"
-        receipts.append(dict(action=action, state=state, video=video, media=media, slot=slot))
+        receipts.append(
+            dict(job=jid, action=action, state=state, video=video, media=media, slot=slot)
+        )
     attempts: list[Json] = []
     for (key,) in keys[:LOCAL_LIMIT]:
         kind, _, value = key.partition(":")
@@ -180,9 +183,21 @@ def remote(api: YouTube, receipts: list[Json], reasons: list[str], deadline: flo
             require(
                 status["uploadStatus"] in ("uploaded", "processed", "failed", "rejected", "deleted")
             )
+            title = item["snippet"].get("title")
+            require(isinstance(title, str) and title.strip())
+            name = "".join(c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum())
+            tag = item.get("etag")
             videos.append(
                 dict(
                     id=vid,
+                    titleKey=hashlib.sha256(name.encode()).hexdigest() if name else None,
+                    absentRevision=(
+                        hashlib.sha256(tag.encode()).hexdigest()
+                        if isinstance(tag, str) and tag and "publishAt" not in status
+                        and status["privacyStatus"] == "private"
+                        and status["uploadStatus"] == "processed"
+                        else None
+                    ),
                     privacy=status["privacyStatus"],
                     processing=status["uploadStatus"],
                     schedule=schedule_evidence(status, checked),
