@@ -9,7 +9,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from youtube_mcp import jobs, standing
+from youtube_mcp import jobs, legacy_batch, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.media import opened
@@ -31,6 +31,11 @@ class Execute(Job):
     channel: str
     publish_at: str
     confirm: Literal["SCHEDULE PUBLIC"]
+
+
+class Legacy(Execute):
+    decision: str
+    reservation: Json
 
 
 class Delegated(Execute):
@@ -190,18 +195,21 @@ def execute(api: YouTube, request: Execute) -> Json:
     if row["state"] in {"check_studio", "scheduled_processing_unverified", "scheduled_processed"}:
         return row
     proof = request.proof if isinstance(request, Delegated) else None
-    require(row["state"] == ("preview" if proof else "approved"))
+    batch = request if isinstance(request, Legacy) else None
+    require(row["state"] == ("preview" if proof or batch else "approved"))
     created = jobs.record(p, job)["created"] if proof else 0
     notify = plan["notify_subscribers"]
     require(type(notify) is bool)
     if notify:
         require(proof is None and re.fullmatch("[a-f0-9]{64}", plan["legacy_handoff_digest"]))
     else:
-        require("legacy_handoff_digest" not in plan)
+        require(batch is None and "legacy_handoff_digest" not in plan)
     require(plan["intent"] == "NEW_PRODUCTION_PUBLIC_RELEASE" and plan["privacy"] == "private")
     spec = Upload.model_validate(plan["metadata"])
 
-    def guard() -> None:
+    def guard(*, continuing: bool = False) -> None:
+        if batch:
+            legacy_batch.guard(p, job, batch.decision, batch.reservation, continuing=continuing)
         if notify:
             require(os.getenv("YT_LEGACY_NOTIFY_JOB") == job)
         require(time.time() < row["expires_unix"], "Approval expired")
@@ -219,22 +227,33 @@ def execute(api: YouTube, request: Execute) -> Json:
         metadata = spec.metadata()
         metadata["status"]["publishAt"] = target
         guard()
-        if proof:
+        if batch:
+            legacy_batch.guard(p, job, batch.decision, batch.reservation, consume=True)
+        elif proof:
             standing.reserve(p, plan, proof, created, video.digest)
         else:
             jobs.claim(p, job, "upload:" + video.digest, target)
         # From here even a timeout is an uncertain public commitment.
-        uploaded = api.upload(video, metadata, guard=guard, notify_subscribers=notify)
+        if batch:
+            uploaded = api.upload(
+                video,
+                metadata,
+                guard=guard,
+                notify_subscribers=notify,
+                chunk_guard=lambda: guard(continuing=True),
+            )
+        else:
+            uploaded = api.upload(video, metadata, guard=guard, notify_subscribers=notify)
         video_id = uploaded["id"]
         # The final PUT was admitted while fresh. Only reconcile its receipt from here.
         jobs.progress(p, job, video_id, "check_studio")
-        if proof is None:
+        if proof is None and batch is None:
             guard()
         require(uploaded["snippet"]["channelId"] == p.channel)
         verify_status(uploaded["status"], spec, target)
         require(uploaded["status"]["containsSyntheticMedia"] is spec.synthetic_media)
         live = verify_owned(api.owned(video_id), spec, target)
-        if proof is None:
+        if proof is None and batch is None:
             guard()
         result = (
             "scheduled_processed"

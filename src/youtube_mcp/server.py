@@ -26,7 +26,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
-from youtube_mcp import auth, jobs, native_broker, policy_device, standing
+from youtube_mcp import auth, jobs, legacy_batch, native_broker, policy_device, standing
 from youtube_mcp.api import Json, YouTube
 from youtube_mcp.config import Profile, Refused, require
 from youtube_mcp.tools import adoption, census, editorial, fresh, intake, research, sync
@@ -117,6 +117,12 @@ def catalog(p: Profile) -> ToolMap:
             fresh.Proposal,
             "Plan a NEW upload for automatic PUBLIC release.",
         )
+        if legacy_batch.enabled(p):
+            entries["legacy_batch"] = (
+                legacy_batch.Request,
+                "Review or authorize six pinned public releases.",
+            )
+            entries["execute_legacy"] = (fresh.Legacy, "Consume one ordered migration reservation.")
         if policy_device.enabled(p):
             entries["standing_policy"] = (
                 policy_device.Request,
@@ -165,6 +171,9 @@ def dispatch(p: Profile, name: str, args: Json) -> Json:
         return row
     if name == "channel_sync":
         return sync.bounded(p)
+    if isinstance(request, legacy_batch.Request):
+        with p.exclusive():
+            return legacy_batch.dispatch(p, request)
     if isinstance(request, policy_device.Request):
         with p.exclusive():
             return policy_device.dispatch(p, request)
@@ -237,6 +246,8 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "execute_standing",
                         "stop_standing",
                         "standing_policy",
+                        "legacy_batch",
+                        "execute_legacy",
                     },
                     destructiveHint=name
                     in {
@@ -247,6 +258,8 @@ def protocol(p: Profile) -> Server[Any, Any]:
                         "execute_standing",
                         "stop_standing",
                         "standing_policy",
+                        "legacy_batch",
+                        "execute_legacy",
                     },
                     openWorldHint=True,
                 ),
