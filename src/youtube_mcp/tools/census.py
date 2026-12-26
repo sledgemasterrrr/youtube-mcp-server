@@ -185,7 +185,9 @@ def remote(api: YouTube, receipts: list[Json], reasons: list[str], deadline: flo
             )
             title = item["snippet"].get("title")
             require(isinstance(title, str) and title.strip())
-            name = "".join(c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum())
+            name = "".join(
+                c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum()
+            )
             tag = item.get("etag")
             videos.append(
                 dict(
@@ -193,7 +195,9 @@ def remote(api: YouTube, receipts: list[Json], reasons: list[str], deadline: flo
                     titleKey=hashlib.sha256(name.encode()).hexdigest() if name else None,
                     absentRevision=(
                         hashlib.sha256(tag.encode()).hexdigest()
-                        if isinstance(tag, str) and tag and "publishAt" not in status
+                        if isinstance(tag, str)
+                        and tag
+                        and "publishAt" not in status
                         and status["privacyStatus"] == "private"
                         and status["uploadStatus"] == "processed"
                         else None
