@@ -162,6 +162,7 @@ def finish_thumbnail(api: YouTube, job: str) -> Json:
     if row["state"] == "scheduled_processed":
         return row
     require(row["state"] in {"check_studio", "scheduled_processing_unverified"})
+    standing.image_guard(p, row)
     if jobs.thumbnail_attempted(p, job):
         # A lost response must not cause another image write or video upload.
         return row
@@ -179,6 +180,7 @@ def finish_thumbnail(api: YouTube, job: str) -> Json:
         ):
             return row
         budget(p, 50)
+        standing.image_guard(p, row)
         jobs.claim_thumbnail(p, job, video_id, digest)
         api.thumbnail(video_id, image)
         jobs.progress(p, job, video_id, "scheduled_processed")

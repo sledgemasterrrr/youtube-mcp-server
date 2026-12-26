@@ -269,11 +269,10 @@ def production_role(
 
 def guard(
     p: Profile, plan: Json, proof: Proof, created: int, *, db: sqlite3.Connection | None = None
-) -> None:
+) -> str:
     if db is None:
         with database(p) as conn:
-            guard(p, plan, proof, created, db=conn)
-        return
+            return guard(p, plan, proof, created, db=conn)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='standing_stops'").fetchone():
         check(
             not db.execute(
@@ -312,6 +311,7 @@ def guard(
         plan["video_sha256"],
         lease_role=role,
     )
+    return digest(pins)
 
 
 def reserve(p: Profile, plan: Json, proof: Proof, created: int, measured: str) -> None:
@@ -345,4 +345,67 @@ def reserve(p: Profile, plan: Json, proof: Proof, created: int, measured: str) -
             ).rowcount
             == 1
         )
-        guard(p, plan, proof, created, db=db)
+        pin = guard(p, plan, proof, created, db=db)
+        if plan["metadata"]["thumbnail"] is not None:
+            db.execute("UPDATE jobs SET expires=? WHERE id=?", (proof.lease["end"], job))
+            db.execute("""CREATE TABLE IF NOT EXISTS standing_images(
+                job TEXT PRIMARY KEY, claim TEXT UNIQUE, lease TEXT, evidence TEXT,
+                pins TEXT, ends INTEGER)""")
+            db.execute(
+                "INSERT INTO standing_images SELECT job,claim,lease,evidence,?,? "
+                "FROM standing_claims WHERE job=?",
+                (pin, proof.lease["end"], job),
+            )
+
+
+def image_guard(p: Profile, row: Json) -> None:
+    """Under the dispatch lock, check ongoing authority, never replay admission."""
+    job, plan = row["job_id"], row["plan"]
+    with database(p) as db:
+
+        def present(table: str) -> bool:
+            return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone())
+
+        claim = (
+            present("standing_claims")
+            and db.execute("SELECT 1 FROM standing_claims WHERE job=?", (job,)).fetchone()
+        )
+        image = (
+            present("standing_images")
+            and db.execute("SELECT 1 FROM standing_images WHERE job=?", (job,)).fetchone()
+        )
+        if not claim and not image and row["expires_unix"] is None:
+            return  # Existing separately approved non-standing flow.
+        check(claim and image and enabled(p))
+        check(os.getenv("YT_PRODUCTION_CHANNEL") == p.channel)
+        check(os.getenv("YT_INTAKE_CHANNEL") == p.channel)
+        check(plan["notify_subscribers"] is False and "legacy_handoff_digest" not in plan)
+        check(os.getenv("YT_LEGACY_NOTIFY_JOB") is None)
+        check(row["state"] == "scheduled_processing_unverified")
+        pins = json.loads(secret(p.secrets / "standing.json"))
+        now = int(time.time())
+        bound = db.execute(
+            """SELECT c.lease FROM standing_claims c
+            JOIN standing_images i USING(job,claim,lease,evidence)
+            JOIN jobs j ON j.id=c.job
+            WHERE c.job=? AND i.pins=? AND i.ends=j.expires AND i.ends>? AND j.video=? AND j.state=?""",
+            (job, digest(pins), now, row["video_id"], row["state"]),
+        ).fetchone()
+        check(bound and digest(plan) == job)
+        policy = pins["policy"]
+        check(pins["active"] == digest(policy) and policy["start"] <= now < policy["end"])
+        if present("standing_stops"):
+            check(
+                not db.execute(
+                    "SELECT 1 FROM standing_stops WHERE lease IN (?,?)", (pins["active"], bound[0])
+                ).fetchone()
+            )
+        if "generation" in pins:
+            from youtube_mcp.policy_device import authorized
+
+            authorized(p, pins, db)
+        else:
+            if present("policy_decisions"):
+                check(not db.execute("SELECT 1 FROM policy_decisions").fetchone())
+            key = bytes.fromhex(pins["profiles"][p.channel][0])
+            verify(key, "production-policy", policy, bytes.fromhex(pins["signature"]))
